@@ -49,6 +49,7 @@ type Session struct {
 	readBuf    []byte
 	// lastRecv 是最近一次收到对端记录的时间（UnixNano），用来判断连接是否已经悄悄断了。
 	lastRecv atomic.Int64
+	retiring atomic.Bool
 
 	mu          sync.Mutex
 	streams     map[uint32]*stream
@@ -98,6 +99,7 @@ func newSession(conn net.Conn, reader *bufio.Reader, send, recv cipher.AEAD, isC
 func (s *Session) rekey(send, recv cipher.AEAD) {
 	s.send, s.recv = send, recv
 	s.sendSeq, s.recvSeq = 0, 0
+	s.retiring.Store(false)
 }
 
 func (s *Session) start() {
@@ -147,6 +149,9 @@ func (s *Session) NumStreams() int {
 	defer s.mu.Unlock()
 	return len(s.streams) + s.unopened
 }
+
+// Retiring 返回会话是否已接近单密钥记录上限，适合让新流切往新会话。
+func (s *Session) Retiring() bool { return s.retiring.Load() }
 
 func (s *Session) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
 func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }

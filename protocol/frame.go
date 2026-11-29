@@ -35,7 +35,8 @@ const (
 	maxWriteBatchPayload = maxWriteBatchFrames * MaxFramePayload
 
 	// maxRecordsPerKey 限制每个方向的 AES-GCM 调用次数，远早于序号回绕。
-	maxRecordsPerKey = 1 << 24
+	maxRecordsPerKey      = 1 << 24
+	recordRetireThreshold = maxRecordsPerKey - (maxRecordsPerKey >> 4)
 
 	// StreamWindow 是每条流、每个方向的初始接收窗口：未被 window 帧追加额度前，对端最多发送这么多字节的 data 负载。
 	StreamWindow = 16 << 20
@@ -139,6 +140,9 @@ func (s *Session) writeFrameLocked(typ byte, id uint32, payload []byte, padLengt
 	}
 	s.send.Seal(plain[:0], seqNonce(&s.sendNonce, s.sendSeq), plain, header)
 	s.sendSeq++
+	if s.sendSeq >= recordRetireThreshold && !s.retiring.Load() {
+		s.retiring.Store(true)
+	}
 	if err := writeAll(s.conn, record); err != nil {
 		s.closeWithError(err)
 		return err
@@ -191,6 +195,9 @@ func (s *Session) writeDataBatchLocked(id uint32, payload []byte, baseDataFrames
 		s.sendSeq++
 		off += recordSize
 	}
+	if s.sendSeq >= recordRetireThreshold && !s.retiring.Load() {
+		s.retiring.Store(true)
+	}
 	if err := writeAll(s.conn, s.writeBuf[:off]); err != nil {
 		s.closeWithError(err)
 		return err
@@ -242,6 +249,9 @@ func (s *Session) readFrame(skipForeign bool) (typ byte, id uint32, payload []by
 			return 0, 0, nil, errors.New("decrypt record failed")
 		}
 		s.recvSeq++
+		if s.recvSeq >= recordRetireThreshold && !s.retiring.Load() {
+			s.retiring.Store(true)
+		}
 		s.lastRecv.Store(time.Now().UnixNano())
 		if len(plain) < FrameHeaderSize {
 			return 0, 0, nil, errors.New("short frame")

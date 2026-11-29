@@ -101,7 +101,7 @@ func (p *tcpPool) earlySession() *tcpSession {
 		select {
 		case <-session.Done():
 		default:
-			if session.early.confirmed.Load() && session.NumStreams() < protocol.MaxSessionStreams {
+			if !session.Retiring() && session.early.confirmed.Load() && session.NumStreams() < protocol.MaxSessionStreams {
 				return session
 			}
 		}
@@ -133,7 +133,7 @@ func (p *tcpPool) session(ctx context.Context) (*tcpSession, error) {
 		p.sessions = alive
 		for i := len(p.sessions) - 1; i >= 0; i-- {
 			session := p.sessions[i]
-			if session.NumStreams() < protocol.MaxSessionStreams {
+			if !session.Retiring() && session.NumStreams() < protocol.MaxSessionStreams {
 				p.mu.Unlock()
 				return session, nil
 			}

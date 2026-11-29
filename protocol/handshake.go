@@ -99,7 +99,7 @@ func Handshake(ctx context.Context, raw net.Conn, peer Peer) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive transport keys: %w", err)
 	}
-	secure := newSession(raw, bufio.NewReader(raw), send, recv, true)
+	secure := newSession(raw, nil, send, recv, true)
 
 	if err := raw.SetReadDeadline(time.Now().Add(readyTimeout)); err != nil {
 		return nil, err

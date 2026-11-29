@@ -14,7 +14,7 @@ mio使用 TOML 作为配置文件格式。
 
 ## 密钥
 
-自版本0.5.1起，mio使用一对预共享密钥进行连接。
+mio使用一对预共享密钥进行连接。
 
 在服务端运行：
 
@@ -22,7 +22,7 @@ mio使用 TOML 作为配置文件格式。
 mio keygen
 ```
 
-以生成这对预共享密钥。
+以生成预共享密钥。
 
 ## 日志
 
@@ -40,7 +40,9 @@ timestamp = true
 - `level`：日志级别，可选值为`"debug"`、`"info"`、`"warn"`、`"error"`。
 - `output`：日志文件的保存路径，留空则输出到控制台。
 - `timestamp`：是否带完整时间戳，默认`false`。
-  为`true`时每条日志以`+0800 2026-11-15 19:00:37`这样的时间开头；
+  
+  为`true`时每条日志类似`+0800 2026-11-15 19:00:37`这样的时间开头；
+
   为`false`时，输出到终端的日志带启动以来的秒数（如`INFO[0012]`），输出到文件的日志不带时间。
 
 ## 客户端配置
@@ -69,13 +71,17 @@ public_key = "mio keygen 输出的 PublicKey"
 
 `socks5_udp`：选填，默认 `false`。
 
-有关这个值以及他为什么为false，参见[QUIC相关](about-quic.md)。
+有关这个值以及他为什么默认为false，参见[QUIC相关](about-quic.md)。
 
 `server`：远端服务器地址。
 
 `server_port`：远端服务器端口。
 
-`transport`：选填。省略或设为 `"auto"` 时，客户端自动在 TCP 和 QUIC 之间选路。`"tcp"` 只走 TCP，`"udp"` 只走 UDP 上的 QUIC。SOCKS5 入口是否接受 UDP 请求由 `socks5_udp` 单独控制。
+`transport`：选填。控制传输协议。
+
+默认为 `auto` ，即客户端自动在 TCP 和 QUIC 之间选路。
+
+`tcp` 只走 TCP，`udp` 只走 UDP 上的 QUIC。
 
 `dest`：伪装目标地址，可以是域名或IP地址。
 

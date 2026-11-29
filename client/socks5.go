@@ -70,7 +70,18 @@ func (node *SOCKS5Node) dial(ctx context.Context, _, _ string, request *socks5.R
 		slog.Error("outbound/mio: open connection to "+target, "err", err)
 		return nil, err
 	}
-	slog.Info("outbound/mio: outbound connection to " + target)
+	if early, ok := conn.(*earlyConn); ok {
+		slog.Info("outbound/mio: opening early connection to " + target)
+		early.onReply = func(err error) {
+			if err != nil {
+				slog.Error("outbound/mio: open connection to "+target, "err", err)
+				return
+			}
+			slog.Info("outbound/mio: outbound connection to " + target)
+		}
+	} else {
+		slog.Info("outbound/mio: outbound connection to " + target)
+	}
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		return conn, nil
 	}

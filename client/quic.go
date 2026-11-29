@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	quicDialTimeout = 5 * time.Second
+	quicDialTimeout = 10 * time.Second
 	replyTimeout    = 10 * time.Second
 )
 
@@ -101,8 +101,13 @@ func dialQUIC(ctx context.Context, peer protocol.Peer) (_ *quicSession, err erro
 		if err := dialCtx.Err(); err != nil {
 			return nil, errors.Join(failures, err)
 		}
-		// 每次只占用剩余预算的一份，避免无响应的地址耗尽整个拨号时限。
-		attempt, stop := context.WithTimeout(dialCtx, time.Until(deadline)/time.Duration(len(addrs)-i))
+		// 每次只占用剩余预算的一份并保留最低单次拨号时间，避免无响应的地址耗尽整个拨号时限。
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, errors.Join(failures, dialCtx.Err())
+		}
+		budget := min(remaining, max(2500*time.Millisecond, remaining/time.Duration(len(addrs)-i)))
+		attempt, stop := context.WithTimeout(dialCtx, budget)
 		session, err := dialQUICAddress(attempt, peer, ip)
 		stop()
 		if err == nil {

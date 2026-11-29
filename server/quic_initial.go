@@ -66,7 +66,7 @@ func initialClientHelloRandom(pkt []byte) ([]byte, initialStatus) {
 		return nil, initialNone
 	}
 	tokenLen, n := readVarint(pkt[i:])
-	if n == 0 {
+	if n == 0 || tokenLen > uint64(len(pkt)-i-n) {
 		return nil, initialNone
 	}
 	i += n + int(tokenLen)
@@ -74,12 +74,12 @@ func initialClientHelloRandom(pkt []byte) ([]byte, initialStatus) {
 		return nil, initialNone
 	}
 	length, n := readVarint(pkt[i:])
-	if n == 0 {
+	if n == 0 || length > uint64(len(pkt)-(i+n)) {
 		return nil, initialNone
 	}
 	pnOffset := i + n
 	end := pnOffset + int(length)
-	if end > len(pkt) || pnOffset+20 > end {
+	if pnOffset+20 > end {
 		return nil, initialNone
 	}
 
@@ -135,7 +135,7 @@ parse:
 			offset, n1 := readVarint(plain[1:])
 			size, n2 := readVarint(plain[1+max(n1, 0):])
 			start := 1 + n1 + n2
-			if n1 == 0 || n2 == 0 || start+int(size) > len(plain) {
+			if n1 == 0 || n2 == 0 || size > uint64(len(plain)-start) {
 				break parse
 			}
 			chunks[offset] = plain[start : start+int(size)]

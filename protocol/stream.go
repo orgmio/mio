@@ -243,6 +243,20 @@ func (st *stream) WriteTo(w io.Writer) (int64, error) {
 			r.consume(nWritten)
 
 			st.mu.Lock()
+			if st.closed {
+				discarded := r.Len() + st.buf.Len()
+				r.release()
+				st.buf.release()
+				st.spare.release()
+				st.mu.Unlock()
+				if release := nWritten + discarded; release > 0 {
+					st.sess.releaseReceiveCredit(release)
+				}
+				if writeErr != nil {
+					return total, writeErr
+				}
+				return total, net.ErrClosed
+			}
 			if r.Len() > 0 {
 				if st.buf.Len() == 0 {
 					st.buf.release()

@@ -40,7 +40,14 @@ type earlyConn struct {
 	replyDeadline time.Time
 	readDeadline  time.Time
 	replyErr      error
+	closed        atomic.Bool
 	onFailure     func()
+	onReply       func(error)
+}
+
+func (c *earlyConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
 }
 
 func (c *earlyConn) Read(p []byte) (int, error) {
@@ -59,9 +66,16 @@ func (c *earlyConn) readReply() error {
 	if c.replyDeadline.IsZero() {
 		return c.replyErr
 	}
+	if c.closed.Load() {
+		c.deadlineMu.Lock()
+		c.replyDeadline = time.Time{}
+		c.replyErr = net.ErrClosed
+		c.deadlineMu.Unlock()
+		return net.ErrClosed
+	}
 	err := protocol.ReadReply(c.Conn)
 	// 调用方可重新设置较短的截止时间，然后重试读取应答。
-	if errors.Is(err, os.ErrDeadlineExceeded) && time.Now().Before(c.replyDeadline) {
+	if errors.Is(err, os.ErrDeadlineExceeded) && time.Now().Before(c.replyDeadline) && !c.closed.Load() {
 		return err
 	}
 	c.deadlineMu.Lock()
@@ -69,11 +83,15 @@ func (c *earlyConn) readReply() error {
 	c.replyErr = err
 	c.Conn.SetReadDeadline(c.readDeadline)
 	c.deadlineMu.Unlock()
+	localClosed := c.closed.Load()
 	if err != nil {
-		if !errors.Is(err, net.ErrClosed) && !errors.Is(err, protocol.ErrConnectFailed) {
+		if !localClosed && !errors.Is(err, net.ErrClosed) && !errors.Is(err, protocol.ErrConnectFailed) && c.onFailure != nil {
 			c.onFailure()
 		}
 		c.Conn.Close()
+	}
+	if !localClosed && c.onReply != nil {
+		c.onReply(err)
 	}
 	return err
 }

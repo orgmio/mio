@@ -6,11 +6,10 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/net/ipv4"
 
 	"github.com/orgmio/mio/protocol/quicauth"
 )
@@ -66,7 +65,7 @@ type flow struct {
 type demux struct {
 	sock     *net.UDPConn
 	destName string
-	dest     atomic.Pointer[net.UDPAddr] // nil 表示还没解析成功，这时未标记的流量会被丢弃
+	dest     atomic.Pointer[[]*net.UDPAddr] // nil 表示还没解析成功，这时未标记的流量会被丢弃
 	replay   *quicauth.ReplayCache
 	virtual  *virtualConn
 
@@ -84,20 +83,38 @@ func newDemux(sock *net.UDPConn, server *ecdh.PublicKey, dest string) *demux {
 		virtual:  newVirtualConn(sock),
 		flows:    make(map[netip.AddrPort]*flow),
 	}
-	d.resolveDest()
+	d.resolveDest(context.Background())
 	return d
 }
 
 // resolveDest 解析真站的 UDP 地址。失败时保留上一次的结果。
-func (d *demux) resolveDest() {
-	addr, err := net.ResolveUDPAddr("udp", d.destName)
+func (d *demux) resolveDest(parent context.Context) {
+	host, portText, err := net.SplitHostPort(d.destName)
 	if err != nil {
-		if d.dest.Load() == nil {
-			slog.Warn("inbound/mio: resolve dest udp, unmarked quic traffic will be dropped", "err", err)
+		return
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		if d.dest.Load() == nil && parent.Err() == nil {
+			if err != nil {
+				slog.Warn("inbound/mio: resolve dest udp, unmarked quic traffic will be dropped", "err", err)
+			} else {
+				slog.Warn("inbound/mio: resolve dest udp, unmarked quic traffic will be dropped")
+			}
 		}
 		return
 	}
-	d.dest.Store(addr)
+	addrs := make([]*net.UDPAddr, len(ips))
+	for i, ip := range ips {
+		addrs[i] = &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}
+	}
+	d.dest.Store(&addrs)
 }
 
 func (d *demux) refreshDest(ctx context.Context) {
@@ -108,12 +125,12 @@ func (d *demux) refreshDest(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.resolveDest()
+			d.resolveDest(ctx)
 		}
 	}
 }
 
-// run 用 recvmmsg 成批读取数据报并分流。数据报缓冲来自池：交给 QUIC 或暂存起来的缓冲由接收方归还，这里换一个新的；
+// run 读取数据报并分流。数据报缓冲来自池：交给 QUIC 或暂存起来的缓冲由接收方归还，这里换一个新的；
 // 转发给真站的缓冲写完就能复用。
 func (d *demux) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -128,47 +145,15 @@ func (d *demux) run(ctx context.Context) {
 		d.readers.Wait()
 	}()
 	go d.refreshDest(ctx)
+	d.readPackets(ctx)
+}
 
-	conn := ipv4.NewPacketConn(d.sock)
-	msgs := make([]ipv4.Message, readBatch)
-	pkts := make([]*udpPacket, readBatch)
-	for i := range msgs {
-		pkts[i] = getPacket()
-		msgs[i].Buffers = [][]byte{pkts[i].data[:]}
-		msgs[i].OOB = pkts[i].oob[:]
+func (d *demux) dispatch(p *udpPacket, now time.Time) bool {
+	ap := p.addr.AddrPort()
+	if ap.Addr().Is4In6() {
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	}
-	defer func() {
-		for _, p := range pkts {
-			putPacket(p)
-		}
-	}()
-	for {
-		n, err := conn.ReadBatch(msgs, 0)
-		if err != nil {
-			if ctx.Err() == nil {
-				slog.Warn("inbound/mio: udp read", "err", err)
-			}
-			return
-		}
-		now := time.Now()
-		for i := range n {
-			addr, ok := msgs[i].Addr.(*net.UDPAddr)
-			if !ok {
-				continue
-			}
-			p := pkts[i]
-			p.n, p.oobn, p.addr = msgs[i].N, msgs[i].NN, addr
-			ap := addr.AddrPort()
-			if ap.Addr().Is4In6() {
-				ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-			}
-			if d.handle(ap, p, now) {
-				pkts[i] = getPacket()
-				msgs[i].Buffers[0] = pkts[i].data[:]
-				msgs[i].OOB = pkts[i].oob[:]
-			}
-		}
-	}
+	return d.handle(ap, p, now)
 }
 
 // handle 分流一个数据报，返回 true 表示 p 已被交出（进了 QUIC 队列或暂存），调用方不能再用它。
@@ -269,12 +254,19 @@ func (d *demux) handle(addr netip.AddrPort, p *udpPacket, now time.Time) bool {
 
 // openRelay 为这个客户端建立到真站的 UDP 连接，并把真站的回包转回客户端。
 func (d *demux) openRelay(client netip.AddrPort) *net.UDPConn {
-	dest := d.dest.Load()
-	if dest == nil {
+	dests := d.dest.Load()
+	if dests == nil {
 		return nil
 	}
-	relay, err := net.DialUDP("udp", nil, dest)
-	if err != nil {
+	var relay *net.UDPConn
+	var err error
+	for _, dest := range *dests {
+		relay, err = net.DialUDP("udp", nil, dest)
+		if err == nil {
+			break
+		}
+	}
+	if relay == nil {
 		slog.Warn("inbound/mio: open udp connection to dest", "err", err)
 		return nil
 	}

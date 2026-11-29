@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/orgmio/mio/internal/tlsrecord"
 	"github.com/orgmio/mio/protocol"
@@ -13,7 +14,12 @@ import (
 
 // maxAuthAttempts 是握手后最多拿来尝试认证的客户端 Application Data 记录数。
 // 认证记录紧跟在客户端的 Finished 之后，超过这个数还没认证的连接不会再认证，之后只做原样转发。
-const maxAuthAttempts = 8
+const (
+	maxAuthAttempts = 8
+
+	preAuthHandshakeTimeout = 15 * time.Second
+	preAuthIdleTimeout      = 60 * time.Second
+)
 
 // closeWrite 只关闭 conn 的发送方向，把对端的 FIN 传递过去；conn 不支持半关闭时整个关闭。
 func closeWrite(conn net.Conn) {
@@ -32,6 +38,9 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 	var shared []byte
 	var connectionClaimed atomic.Bool
 
+	client.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
+	dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
+
 	camouflageStopped := make(chan struct{})
 	go func() {
 		defer close(camouflageStopped)
@@ -41,9 +50,13 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 				// 遇到 HelloRetryRequest 时会有两条 ServerHello，以最后一条为准。
 				random := bytes.Clone(body[6:38])
 				serverRandom.Store(&random)
+				dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
 			case header[0] == tlsrecord.TypeAppData:
 				// Application Data 只会出现在 ServerHello 之后，后面的内容不必再解析。
+				dest.SetReadDeadline(time.Time{})
 				return tlsrecord.Passthrough
+			default:
+				dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
 			}
 			return tlsrecord.Forward
 		})
@@ -65,10 +78,12 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 			clientKeyShare, _ = tlsrecord.X25519KeyShare(body)
 		}
 		if header[0] != tlsrecord.TypeAppData {
+			client.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
 			return tlsrecord.Forward
 		}
 		random := serverRandom.Load()
 		if random == nil || clientKeyShare == nil {
+			client.SetReadDeadline(time.Time{})
 			return tlsrecord.Passthrough
 		}
 		var ok bool
@@ -76,8 +91,10 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 			return tlsrecord.Claim
 		}
 		if attempts++; attempts >= maxAuthAttempts {
+			client.SetReadDeadline(time.Time{})
 			return tlsrecord.Passthrough
 		}
+		client.SetReadDeadline(time.Now().Add(preAuthIdleTimeout))
 		return tlsrecord.Forward
 	})
 

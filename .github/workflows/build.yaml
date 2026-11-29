@@ -60,10 +60,15 @@ jobs:
           go-version: "stable"
           cache: false
 
+      - name: Set up musl
+        if: matrix.dickname == 'linux-amd64-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install musl musl-dev musl-tools
+
       - name: Build!
         shell: bash
         run: |
-          sudo apt-get install musl musl-dev musl-tools
           ${{ matrix.tag }} go build -o ./mio-${{ matrix.dickname }} .
 
       - name: Release

@@ -7,8 +7,10 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -33,11 +35,16 @@ const (
 	timestampNone                          // INFO 消息
 )
 
+type logSink struct {
+	mu   sync.Mutex
+	out  io.Writer
+	file *os.File
+}
+
 // logHandler 把 slog 记录写成一行：级别、时间戳、消息。
 // 名为 err 的属性接在消息后面写成 ": 错误"，其余属性写成 " 键=值"。
 type logHandler struct {
-	mu        *sync.Mutex
-	out       io.Writer
+	sink      *logSink
 	level     slog.Level
 	color     bool
 	timestamp timestampMode
@@ -46,7 +53,7 @@ type logHandler struct {
 }
 
 func newLogHandler(out io.Writer, level slog.Level, color bool, timestamp timestampMode) *logHandler {
-	return &logHandler{mu: new(sync.Mutex), out: out, level: level, color: color, timestamp: timestamp}
+	return &logHandler{sink: &logSink{out: out}, level: level, color: color, timestamp: timestamp}
 }
 
 func (h *logHandler) Enabled(_ context.Context, level slog.Level) bool { return level >= h.level }
@@ -163,9 +170,9 @@ func (h *logHandler) Handle(_ context.Context, record slog.Record) error {
 	})
 	line.WriteByte('\n')
 
-	h.mu.Lock()
-	_, err := h.out.Write(line.Bytes())
-	h.mu.Unlock()
+	h.sink.mu.Lock()
+	_, err := h.sink.out.Write(line.Bytes())
+	h.sink.mu.Unlock()
 	return err
 }
 
@@ -208,7 +215,10 @@ func setupLog(cfg config.Log) (func(), error) {
 		return func() {}, nil
 	}
 
-	file, err := os.OpenFile(cfg.Output, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	openFile := func() (*os.File, error) {
+		return os.OpenFile(cfg.Output, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	}
+	file, err := openFile()
 	if err != nil {
 		return nil, fmt.Errorf("open log file %q: %w", cfg.Output, err)
 	}
@@ -216,6 +226,49 @@ func setupLog(cfg config.Log) (func(), error) {
 	if cfg.Timestamp {
 		timestamp = timestampFull
 	}
-	slog.SetDefault(slog.New(newLogHandler(file, level, false, timestamp)))
-	return func() { file.Close() }, nil
+	handler := newLogHandler(file, level, false, timestamp)
+	handler.sink.file = file
+	slog.SetDefault(slog.New(handler))
+
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-hup:
+				next, err := openFile()
+				if err != nil {
+					slog.Warn("reopen log file", "path", cfg.Output, "err", err)
+					continue
+				}
+				handler.sink.mu.Lock()
+				old := handler.sink.file
+				handler.sink.file = next
+				handler.sink.out = next
+				handler.sink.mu.Unlock()
+				if old != nil {
+					old.Close()
+				}
+			}
+		}
+	})
+	var closeOnce sync.Once
+	return func() {
+		closeOnce.Do(func() {
+			signal.Stop(hup)
+			close(done)
+			wg.Wait()
+			handler.sink.mu.Lock()
+			if handler.sink.file != nil {
+				handler.sink.file.Close()
+				handler.sink.file = nil
+				handler.sink.out = io.Discard
+			}
+			handler.sink.mu.Unlock()
+		})
+	}, nil
 }

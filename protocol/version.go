@@ -3,11 +3,15 @@ package protocol
 import "strings"
 
 // 这里是 mio 的协议版本。
-const Version = "1.0.5"
+
+const Version = "2.0.0"
 
 var kdfVersion = protocolKDFVersion(Version)
 
-// KDFVersion 返回认证用的主版本标签。v1 固定沿用 "1.0.0"。
+// KDFVersion 返回认证用的主版本标签。
+// 示例：
+// 版本 "1.0.6" 对应的 KDFVersion 为 "1"。
+
 func KDFVersion() string { return kdfVersion }
 
 func protocolKDFVersion(version string) string {
@@ -17,5 +21,5 @@ func protocolKDFVersion(version string) string {
 	}) {
 		panic("invalid mio protocol major version: " + version)
 	}
-	return major + ".0.0"
+	return major
 }
