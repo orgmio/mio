@@ -151,7 +151,7 @@ func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr) (*q
 	}
 
 	slog.InfoContext(ctx, "outbound/mio: QUIC handshake complete, starting mio authentication", "peer", addr.String())
-	congestion.UseBBR(conn)
+	congestion.UseCubo(conn)
 	session := &quicSession{conn: conn, transport: transport, udp: udp}
 	if err := session.authenticate(ctx, peer.PublicKey); err != nil {
 		session.Close()

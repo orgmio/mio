@@ -1,13 +1,13 @@
-// Package congestion 为 mio 的 QUIC 连接提供拥塞控制，BBR 实现来自 Hysteria2。
+// Package congestion 为 mio 的 QUIC 连接提供 cubo 拥塞控制。
 package congestion
 
 import (
 	"github.com/apernet/quic-go"
 
-	"github.com/orgmio/mio/protocol/congestion/bbr"
+	"github.com/orgmio/mio/protocol/congestion/cubo"
 )
 
-// UseBBR 在 QUIC 握手完成后为 conn 安装 BBR 拥塞控制器。
-func UseBBR(conn *quic.Conn) {
-	conn.SetCongestionControl(bbr.NewBbrSender(bbr.DefaultClock{}, conn.InitialPacketSize()))
+// UseCubo 在 QUIC 握手完成后为 conn 安装 cubo 拥塞控制器。
+func UseCubo(conn *quic.Conn) {
+	conn.SetCongestionControl(cubo.NewSender(conn.InitialPacketSize()))
 }

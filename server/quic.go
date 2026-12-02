@@ -99,7 +99,7 @@ func (s *Server) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	defer streams.Wait()
 	defer cancel()
 	defer conn.CloseWithError(0, "")
-	congestion.UseBBR(conn)
+	congestion.UseCubo(conn)
 	if err := s.authQUIC(ctx, conn); err != nil {
 		slog.Debug("inbound/mio: quic auth from "+conn.RemoteAddr().String(), "err", err)
 		return
