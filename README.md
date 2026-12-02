@@ -39,7 +39,7 @@ o可以理解为output（输出）
 
 ## ⚖️ 条款
 
-此项目基于[Mo Public License](https://867678.xyz/docs/mopl)授权。
+此项目基于`GNU AGPL-v3-or-later`授权。
 
 引用的其他项目使用他们自身的许可条款。
 

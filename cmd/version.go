@@ -12,7 +12,7 @@ import (
 
 // 这里是 mio 的程序版本。
 
-const Version = "0.8.1"
+const Version = "0.8.2"
 
 var nameOnly bool
 
