@@ -21,15 +21,12 @@ type Sender struct {
 	pacer    tokenPacer
 	sampler  *rateSampler
 
-	core   coreState
-	params coreParams
+	core coreState
 
 	epochBase       monotime.Time
 	maxDatagramSize congestion.ByteCount
-	bytesInFlight   congestion.ByteCount
 
 	cwnd           uint32
-	cwndCnt        uint32
 	cwndClamp      uint32
 	ssthresh       uint32
 	pacingRate     uint64
@@ -51,7 +48,6 @@ func NewSender(initialMaxDatagramSize congestion.ByteCount) *Sender {
 	}
 	s := &Sender{
 		sampler:         newRateSampler(),
-		params:          defaultParams(),
 		maxDatagramSize: initialMaxDatagramSize,
 		cwnd:            initialCwndPackets,
 		cwndClamp:       uint32(congestion.MaxCongestionWindowPackets),
@@ -60,17 +56,7 @@ func NewSender(initialMaxDatagramSize congestion.ByteCount) *Sender {
 		lastSent:        invalidPacketNumber,
 		endRecoveryAt:   invalidPacketNumber,
 	}
-	s.pacingRate = s.core.init(
-		usecPerSec,
-		defaultInitRTTUs,
-		s.cwnd,
-		uint32(initialMaxDatagramSize),
-		0,
-		&s.params,
-	)
-	// 将真实 min_rtt 保持为未测量状态，待首个有效 ACK RTT 样本到达后锁定。
-	s.core.minRTTUs = 0
-	s.core.flags &^= flagHasRTT
+	s.pacingRate = s.core.init(usecPerSec, defaultInitRTTUs, s.cwnd, uint32(initialMaxDatagramSize))
 
 	s.pacer = newTokenPacer(initialMaxDatagramSize)
 	return s
@@ -169,15 +155,17 @@ func (s *Sender) OnPacketSent(
 	if s.epochBase.IsZero() && !sentTime.IsZero() {
 		s.epochBase = sentTime
 	}
-	if bytesInFlight == 0 && s.sampler.deliveredPkts > 0 {
-		s.pacingRate = s.core.onTxStart(true, 0, s.pacingRate)
+	if isRetransmittable && bytesInFlight == 0 && s.sampler.isAppLimited {
+		s.core.onIdle()
+		if s.core.mode == modeProbe && s.core.targetRate > 0 {
+			s.pacingRate = bwToRateBps(s.core.targetRate, steadyGain, 0)
+		}
 	}
 
 	s.pacer.onPacketSent(sentTime, bytes, s.pacerRateBps())
 	s.lastSent = packetNumber
-	s.bytesInFlight = bytesInFlight + bytes
 
-	if s.bytesInFlight+s.maxDatagramSize >= s.GetCongestionWindow() {
+	if isRetransmittable && bytesInFlight+bytes+s.maxDatagramSize >= s.GetCongestionWindow() {
 		s.wasCwndLim = true
 	}
 
@@ -225,12 +213,12 @@ func (s *Sender) OnCongestionEventEx(
 	if inFlight < 0 {
 		inFlight = 0
 	}
-	s.bytesInFlight = inFlight
 
 	rs := s.sampler.onCongestionEvent(eventTime, ackedPackets, lostPackets)
 	rttUs := s.sampleRTTUs(rs.rttUs, len(ackedPackets) > 0)
 	srttUs := s.currentSRTTUs(rttUs)
 
+	ecn := s.ecnPending
 	newLossEpisode := false
 	if len(lostPackets) > 0 {
 		largestLost := lostPackets[len(lostPackets)-1].PacketNumber
@@ -246,13 +234,13 @@ func (s *Sender) OnCongestionEventEx(
 	}
 
 	if newLossEpisode {
-		s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srttUs, s.caState)
+		s.ssthresh = s.core.ssthresh(s.cwnd, mss, srttUs, ecn || (rttUs > 0 && !s.core.isQueueLow(uint32(rttUs))))
 		nextState := caRecovery
 		if len(lostPackets) == 0 {
 			nextState = caCWR
 		}
 		if s.caState != caLoss {
-			s.core.onStateChange(nextState, s.cwnd)
+			s.core.onStateChange(nextState, nowUs)
 			s.caState = nextState
 		}
 		if s.lastSent != invalidPacketNumber {
@@ -262,70 +250,49 @@ func (s *Sender) OnCongestionEventEx(
 		largestAcked := ackedPackets[len(ackedPackets)-1].PacketNumber
 		if s.endRecoveryAt == invalidPacketNumber || largestAcked > s.endRecoveryAt {
 			if s.caState != caLoss || s.cwnd >= s.ssthresh {
-				s.core.onStateChange(caOpen, s.cwnd)
+				s.core.onStateChange(caOpen, nowUs)
 				s.caState = caOpen
 			}
 		}
 	}
 
-	// 仅发生定时器判丢而无新确认包到达时，立即收敛窗口与发送速率。
-	if len(ackedPackets) == 0 {
-		if newLossEpisode && (s.core.mode != modeStartup || !s.core.isQueueLow(srttUs)) {
-			s.cwnd = max(minCwndPackets, min(s.cwnd, s.ssthresh))
-			s.cwndCnt = 0
-			in := ackIn{
-				nowUs:             nowUs,
-				currentPacingRate: s.pacingRate,
-				rsRTTUs:           rttUs,
-				rsLosses:          rs.losses,
-				srttUs:            srttUs,
-				mss:               mss,
-				cwnd:              s.cwnd,
-				ssthresh:          s.ssthresh,
-				packetsInFlight:   s.bytesToPacketsCeil(s.bytesInFlight),
-				caState:           s.caState,
-			}
-			s.pacingRate = s.core.updatePacingRate(&s.params, &in, s.cwnd)
-		}
+	// Apply the window reduction even when loss is reported without any ACK.
+	if newLossEpisode {
+		s.cwnd = min(s.cwnd, s.ssthresh)
+	}
+	isCwndLim := s.wasCwndLim || priorInFlight+s.maxDatagramSize >= cwndBytes
+	if rs.ackedPkts > 0 {
+		s.wasCwndLim = false
+	}
+	if rs.ackedPkts == 0 && rs.losses == 0 && !ecn {
 		return
 	}
 
-	ackedSegs := uint32((uint64(rs.ackedBytes) + uint64(mss) - 1) / uint64(mss))
-	if ackedSegs == 0 {
-		ackedSegs = 1
-	}
-	isCwndLim := s.wasCwndLim || priorInFlight+s.maxDatagramSize >= cwndBytes
-	s.wasCwndLim = false
-
 	in := ackIn{
 		nowUs:             nowUs,
-		maxPacingRate:     0,
 		currentPacingRate: s.pacingRate,
 		delivered:         s.sampler.deliveredPkts,
 		priorDelivered:    rs.priorDelivered,
-		rsDelivered:       rs.deliveredPkts,
 		rsDeliveredBytes:  rs.deliveredBytes,
 		rsIntervalUs:      rs.intervalUs,
 		rsRTTUs:           rttUs,
 		rsLosses:          rs.losses,
-		ackedSacked:       ackedSegs,
+		ackedPackets:      rs.ackedPkts,
 		srttUs:            srttUs,
 		mss:               mss,
 		cwnd:              s.cwnd,
-		cwndCnt:           s.cwndCnt,
 		cwndClamp:         s.cwndClamp,
 		ssthresh:          s.ssthresh,
-		packetsInFlight:   s.bytesToPacketsCeil(s.bytesInFlight),
-		priorCwnd:         s.cwnd,
+		packetsInFlight:   s.bytesToPacketsCeil(inFlight),
 		caState:           s.caState,
 		isAppLimited:      rs.isAppLimited,
 		isCwndLimited:     isCwndLim,
+		ecn:               ecn,
 	}
 
 	var out ackOut
-	s.core.onAck(&s.params, &in, &out)
+	s.core.onAck(&in, &out)
 	s.cwnd = max(out.cwnd, minCwndPackets)
-	s.cwndCnt = out.cwndCnt
 	s.pacingRate = out.pacingRate
 }
 
@@ -335,11 +302,10 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 	}
 	mss := uint32(max(s.maxDatagramSize, 1))
 	srttUs := s.currentSRTTUs(-1)
-	s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srttUs, caLoss)
-	s.core.onStateChange(caLoss, s.cwnd)
+	s.ssthresh = s.core.ssthresh(s.cwnd, mss, srttUs, false)
+	s.core.onStateChange(caLoss, s.nowUs(monotime.Now()))
 	s.caState = caLoss
 	s.cwnd = minCwndPackets
-	s.cwndCnt = 0
 	if s.lastSent != invalidPacketNumber {
 		s.endRecoveryAt = s.lastSent
 	}
@@ -372,16 +338,7 @@ func (s *Sender) SetMaxDatagramSize(size congestion.ByteCount) {
 		s.cwnd = scalePkts(s.cwnd)
 	}
 	s.ssthresh = scalePkts(s.ssthresh)
-	if s.core.lastMaxCwnd > 0 {
-		s.core.lastMaxCwnd = scalePkts(s.core.lastMaxCwnd)
-	}
-	if s.core.savedCwnd > 0 {
-		s.core.savedCwnd = scalePkts(s.core.savedCwnd)
-	}
-	if s.core.tcpCwnd > 0 {
-		s.core.tcpCwnd = scalePkts(s.core.tcpCwnd)
-	}
-	s.core.epochStartMs = 0
+	s.core.savedCwnd = scalePkts(s.core.savedCwnd)
 	s.pacer.setMaxDatagramSize(size)
 }
 

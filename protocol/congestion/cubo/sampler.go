@@ -185,7 +185,6 @@ type rateSample struct {
 	intervalUs     int32
 	rttUs          int32
 	ackedPkts      uint32
-	ackedBytes     congestion.ByteCount
 	losses         int32
 	isAppLimited   bool
 }
@@ -261,7 +260,6 @@ func (r *rateSampler) onCongestionEvent(
 
 	for _, ack := range ackedPackets {
 		rs.ackedPkts++
-		rs.ackedBytes += ack.BytesAcked
 
 		if r.isAppLimited && (r.endOfAppLimitedPhase == invalidPacketNumber || ack.PacketNumber > r.endOfAppLimitedPhase) {
 			r.isAppLimited = false
@@ -288,14 +286,6 @@ func (r *rateSampler) onCongestionEvent(
 		if rtt := eventTime.Sub(state.sentTime); rtt > 0 && (minSampleRTT == 0 || rtt < minSampleRTT) {
 			minSampleRTT = rtt
 		}
-	}
-
-	if len(ackedPackets) > 0 {
-		leastUnacked := ackedPackets[len(ackedPackets)-1].PacketNumber - 2
-		r.queue.removeUpTo(leastUnacked)
-	} else if len(lostPackets) > 0 {
-		leastUnacked := lostPackets[len(lostPackets)-1].PacketNumber + 1
-		r.queue.removeUpTo(leastUnacked)
 	}
 
 	if !hasAnchor {

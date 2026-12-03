@@ -1,44 +1,19 @@
-// Package cubo 实现 cubo 混合拥塞控制算法的纯 Go 定点数状态机与 QUIC 发送端控制器。
-//
-// cubo 综合了 BBR 风格的指数级快速启动与 Pacing 整形，以及 CUBIC 风格的稳态极限带宽探测：
-//   - STARTUP  : 以 2.885x 增益快速撑开管道，容忍轻量随机丢包，在连续 3 轮带宽增长不足 25% 或队列重度拥塞时退出；
-//   - DRAIN    : 以 0.50x 速率短暂排空启动残留队列，使在途量回到约 1 BDP；
-//   - CRUISE   : 按 RFC 9438 CUBIC 曲线探测上限，配合 +6.25% 低排队 Pacing 余量、非排队随机丢包 BDP 保护下限、带宽增长追赶与深缓冲延迟软刹车；
-//   - PROBE_RTT: 仅在 min_rtt 过期且确实存在排队抬升时触发温和探测（>= BDP/2），刷新基准传播延迟。
+// Package cubo implements Cubo v0.1.2 rate-and-delay congestion control for QUIC.
 package cubo
 
 const (
-	gainShift = 8
-	gainUnit  = uint32(1 << gainShift) // 256 == 1.00x
-
-	bwShift   = 6
-	bwUsecNum = uint64(15625) // 1,000,000 / 64
-
-	betaScale = uint32(1024)
-	betaCubic = uint32(717) // 717/1024 ~= 0.7002
-	cCubic    = uint32(410) // 410/1024 ~= 0.4004
-	hzShift   = 10          // 1024 ticks/sec
-
-	defaultStartupGain      = uint32(739) // 2/ln(2) ~= 2.885x
-	drainGain               = uint32(128) // 0.50x
-	defaultProbeGain        = uint32(272) // 1.0625x
-	steadyGain              = uint32(256) // 1.00x
-	probeRTTGain            = uint32(192) // 0.75x
-	recoveryGain            = uint32(230) // ~0.90x
-	bwWinRounds             = uint32(10)
-	fullBwRounds            = uint32(3)
-	defaultProbeRTTInterval = uint32(10000)
-	defaultProbeRTTDuration = uint32(200)
-	defaultDelayBrakePct    = uint32(250)
-	delayBrakeMinQueueUs    = uint32(40000)
-	maxDrainRounds          = uint32(2)
-	infiniteSsthresh        = uint32(0x7fffffff)
-
-	usecPerMsec = uint64(1000)
-	usecPerSec  = uint64(1000000)
-	u16Max      = uint32(0xffff)
-	u32Max      = ^uint32(0)
-	u64Max      = ^uint64(0)
+	holdDelayPercent = 175
+	gainShift        = 8
+	bwShift          = 6
+	bwUsecNum        = uint64(15625)
+	steadyGain       = uint32(256)
+	startupGain      = uint32(739)
+	probeRTTGain     = uint32(192)
+	infiniteSsthresh = uint32(0x7fffffff)
+	usecPerMsec      = uint64(1000)
+	usecPerSec       = uint64(1000000)
+	u32Max           = ^uint32(0)
+	u64Max           = ^uint64(0)
 )
 
 type caState uint8
@@ -55,20 +30,8 @@ type mode uint8
 
 const (
 	modeStartup mode = iota
-	modeDrain
-	modeCruise
+	modeProbe
 	modeProbeRTT
-)
-
-const (
-	flagHasRTT uint8 = 1 << iota
-	flagFullBwReached
-	flagRoundStart
-	flagIdleRestart
-	flagProbeRTTArmed
-	flagCongReduced
-	flagProbeRTTDrained
-	flagProbeRTTAborted
 )
 
 type minmaxSample struct {
@@ -126,128 +89,6 @@ func (m *minmax) runningMax(win, t, meas uint32) uint32 {
 	return m.subwinUpdate(win, val)
 }
 
-func cbrt64(x uint64) uint32 {
-	if x == 0 {
-		return 0
-	}
-	var bits uint32
-	for tmp := x; tmp > 0; tmp >>= 1 {
-		bits++
-	}
-	lo := uint64(1) << ((bits - 1) / 3)
-	hi := uint64(1) << ((bits + 2) / 3)
-	if hi > 2642245 {
-		hi = 2642245
-	}
-	if lo > hi {
-		lo = hi
-	}
-	var ans uint64
-	for lo <= hi {
-		mid := lo + ((hi - lo) >> 1)
-		cube := mid * mid * mid
-		if cube == x {
-			return uint32(mid)
-		}
-		if cube < x {
-			ans = mid
-			lo = mid + 1
-		} else {
-			if mid == 0 {
-				break
-			}
-			hi = mid - 1
-		}
-	}
-	return uint32(ans)
-}
-
-type coreParams struct {
-	startupGain        uint32
-	probeGain          uint32
-	delayBrakePct      uint32
-	probeRTTIntervalMs uint32
-	probeRTTDurationMs uint32
-	tcpFriendliness    bool
-	fastConvergence    bool
-}
-
-func defaultParams() coreParams {
-	return coreParams{
-		startupGain:        defaultStartupGain,
-		probeGain:          defaultProbeGain,
-		delayBrakePct:      defaultDelayBrakePct,
-		probeRTTIntervalMs: defaultProbeRTTInterval,
-		probeRTTDurationMs: defaultProbeRTTDuration,
-		tcpFriendliness:    true,
-		fastConvergence:    true,
-	}
-}
-
-type coreState struct {
-	bw               minmax
-	minRTTUs         uint32
-	minRTTStampMs    uint32
-	nextRTTDelivered uint32
-	roundCnt         uint32
-	fullBw           uint32
-	roundBwHi        uint32
-
-	lastMaxCwnd    uint32
-	bicOriginPoint uint32
-	bicK           uint32
-	epochStartMs   uint32
-	savedCwnd      uint32
-	tcpCwnd        uint32
-	ackCnt         uint32
-	probeRTTMinUs  uint32
-	lastRTTUs      uint32
-	probeRTTDoneMs uint32
-	prevSrttUs     uint32
-
-	roundDelivered uint16
-	roundLosses    uint16
-
-	mode        mode
-	fullBwCnt   uint8
-	bwDropCnt   uint8
-	flags       uint8
-	caStatePrev caState
-}
-
-type ackIn struct {
-	nowUs             uint64
-	maxPacingRate     uint64
-	currentPacingRate uint64
-
-	delivered        uint32
-	priorDelivered   uint32
-	rsDelivered      uint32
-	rsDeliveredBytes uint64
-	rsIntervalUs     int32
-	rsRTTUs          int32
-	rsLosses         int32
-	ackedSacked      uint32
-	srttUs           uint32
-	mss              uint32
-	cwnd             uint32
-	cwndCnt          uint32
-	cwndClamp        uint32
-	ssthresh         uint32
-	packetsInFlight  uint32
-	priorCwnd        uint32
-
-	caState       caState
-	isAppLimited  bool
-	isCwndLimited bool
-}
-
-type ackOut struct {
-	pacingRate uint64
-	cwnd       uint32
-	cwndCnt    uint32
-}
-
 func nowMs(nowUs uint64) uint32 {
 	ms := uint32(nowUs / usecPerMsec)
 	if ms == 0 {
@@ -301,808 +142,482 @@ func cwndToRateBps(cwnd, mss, rttUs, gainQ8 uint32, maxPacingRate uint64) uint64
 	return rate
 }
 
-func (c *coreState) bwBps() uint64 {
-	return uint64(c.bw.get()) << bwShift
+type coreState struct {
+	mode                                 mode
+	bw                                   minmax
+	minRTTUs, minRTTStampMs              uint32
+	round, nextDelivered                 uint32
+	roundDelivered, roundLosses          uint32
+	roundPeak, startupBaseline           uint32
+	stalledRounds                        uint8
+	probeRounds, cleanRounds, lossStreak uint8
+	contesting, sawFlatLoss              bool
+	prevSRTTUs, extraAcked               uint32
+
+	targetRate, safeRate          uint32 // units of 64 bytes per second
+	probeDelivered, probeDeadline uint32
+	probeStep                     int
+	probeActive, probeCooldown    bool
+	preLossRate                   uint32
+	episodeCut                    bool
+
+	savedCwnd, refreshMinRTT, refreshDeadline uint32
+	refreshDrained, refreshArmed              bool
+}
+
+type ackIn struct {
+	nowUs, currentPacingRate                   uint64
+	delivered, priorDelivered                  uint32
+	rsDeliveredBytes                           uint64
+	rsIntervalUs, rsRTTUs, rsLosses            int32
+	ackedPackets, srttUs, mss                  uint32
+	cwnd, cwndClamp, ssthresh, packetsInFlight uint32
+	caState                                    caState
+	isAppLimited, isCwndLimited                bool
+	ecn                                        bool
+}
+
+type ackOut struct {
+	pacingRate uint64
+	cwnd       uint32
+}
+
+func (c *coreState) init(nowUs uint64, srttUs, cwnd, mss uint32) uint64 {
+	*c = coreState{minRTTStampMs: nowMs(nowUs), probeStep: 1}
+	return cwndToRateBps(cwnd, mss, srttUs, startupGain, 0)
+}
+
+func rateToPackets(rate, rttUs, mss uint32) uint32 {
+	denominator := bwUsecNum * uint64(safeMSS(mss))
+	numerator := uint64(rate) * uint64(rttUs)
+	packets := numerator / denominator
+	if numerator%denominator != 0 {
+		packets++
+	}
+	return uint32(min(packets, uint64(u32Max)))
 }
 
 func (c *coreState) bdpPkts(mss uint32) uint32 {
-	bw64 := c.bw.get()
-	smss := uint64(safeMSS(mss))
-	if bw64 == 0 || c.minRTTUs == 0 {
-		return 4
-	}
-	bps := uint64(bw64) << bwShift
-	var bdpBytes uint64
-	if bps <= u64Max/uint64(c.minRTTUs) {
-		bdpBytes = (bps * uint64(c.minRTTUs)) / usecPerSec
-	} else {
-		bdpBytes = (bps / usecPerSec) * uint64(c.minRTTUs)
-	}
-	pkts := (bdpBytes + smss - 1) / smss
-	if pkts < 2 {
-		return 2
-	}
-	if pkts > uint64(u32Max) {
-		return u32Max
-	}
-	return uint32(pkts)
+	return max(minCwndPackets, rateToPackets(c.bw.get(), c.minRTTUs, mss))
 }
 
-func (c *coreState) isQueueLow(srttUs uint32) bool {
-	if (c.flags&flagHasRTT) == 0 || c.minRTTUs == 0 || srttUs == 0 {
+func (c *coreState) isQueueLow(rttUs uint32) bool {
+	if c.minRTTUs == 0 || rttUs == 0 {
 		return true
 	}
-	threshUs := uint32((uint64(c.minRTTUs) * 5) / 4)
-	if srttUs <= threshUs {
-		return true
-	}
-	if c.mode == modeCruise &&
-		c.lastRTTUs > 0 && c.lastRTTUs <= threshUs &&
-		c.prevSrttUs > 0 && srttUs <= c.prevSrttUs {
-		return true
-	}
-	return false
+	return uint64(rttUs) <= uint64(c.minRTTUs)+max(uint64(c.minRTTUs)/4, 1500)
 }
 
-func (c *coreState) isAckQueued(in *ackIn) bool {
-	if !c.isQueueLow(in.srttUs) {
-		return true
+func (c *coreState) measure(in *ackIn) (uint32, bool) {
+	newRound := in.ackedPackets > 0 && int32(in.priorDelivered-c.nextDelivered) >= 0
+	if newRound {
+		c.nextDelivered = in.delivered
+		c.round++
 	}
-	if (c.flags&flagHasRTT) != 0 && c.minRTTUs > 0 && in.rsRTTUs > 0 {
-		if uint64(uint32(in.rsRTTUs)) > (uint64(c.minRTTUs)*5)/4 {
-			return true
+	var sample uint32
+	if in.rsIntervalUs > 0 && in.rsDeliveredBytes > 0 {
+		bytes := min(in.rsDeliveredBytes, u64Max/bwUsecNum)
+		sample = uint32(min(bytes*bwUsecNum/uint64(in.rsIntervalUs), uint64(u32Max)))
+		if !in.isAppLimited || sample >= c.bw.get() {
+			c.bw.runningMax(8, c.round, sample)
 		}
 	}
-	return false
+	return sample, newRound
 }
 
-func (c *coreState) isDelayBraked(params *coreParams, srttUs uint32) bool {
-	if params.delayBrakePct == 0 || (c.flags&flagHasRTT) == 0 ||
-		c.minRTTUs == 0 || srttUs <= c.minRTTUs {
-		return false
-	}
-	threshUs := (uint64(c.minRTTUs) * uint64(params.delayBrakePct)) / 100
-	if uint64(srttUs) <= threshUs {
-		return false
-	}
-	return (srttUs - c.minRTTUs) > delayBrakeMinQueueUs
-}
-
-func (c *coreState) pacingGainQ8(params *coreParams, srttUs uint32) uint32 {
-	switch c.mode {
-	case modeStartup:
-		return params.startupGain
-	case modeDrain:
-		return drainGain
-	case modeProbeRTT:
-		return probeRTTGain
-	default:
-		if c.caStatePrev >= caCWR && !c.isQueueLow(srttUs) {
-			return recoveryGain
-		}
-		if c.isDelayBraked(params, srttUs) {
-			return steadyGain
-		}
-		if c.isQueueLow(srttUs) && c.bwDropCnt == 0 && c.caStatePrev < caCWR {
-			return params.probeGain
-		}
-		return steadyGain
-	}
-}
-
-func (c *coreState) enterCruise(cwnd, mss uint32) {
-	bdp := c.bdpPkts(mss)
-	anchor := max(cwnd, bdp)
-	c.mode = modeCruise
-	c.epochStartMs = 0
-	c.ackCnt = 0
-	c.lastRTTUs = 0
-	c.prevSrttUs = 0
-	c.roundBwHi = 0
-	c.bwDropCnt = 0
-	c.tcpCwnd = anchor
-	if c.lastMaxCwnd < anchor {
-		c.lastMaxCwnd = anchor
-	}
-}
-
-func (c *coreState) enterDrain(cwnd, mss, srttUs, curMs uint32) {
-	bdp := c.bdpPkts(mss)
-	drainMs := uint32(50)
-	if srttUs > 0 {
-		drainMs = max(10, (srttUs/1000)*maxDrainRounds)
-	}
-	c.mode = modeDrain
-	c.probeRTTDoneMs = curMs + drainMs
-	if c.lastMaxCwnd == 0 {
-		c.lastMaxCwnd = max(bdp, cwnd)
-	}
-}
-
-func (c *coreState) updateBwAndRound(in *ackIn) bool {
-	mss := safeMSS(in.mss)
-	curBw := c.bw.get()
-	bwContracted := false
-
-	c.flags &^= flagRoundStart
-
-	if int32(in.priorDelivered-c.nextRTTDelivered) >= 0 {
-		c.nextRTTDelivered = in.delivered
-		c.roundCnt++
-		c.flags |= flagRoundStart
-
-		if c.mode == modeCruise && !in.isAppLimited &&
-			uint64(in.cwnd) >= (uint64(c.bdpPkts(mss))*4)/5 &&
-			c.roundBwHi > 0 && curBw > 0 {
-			if uint64(c.roundBwHi) < (uint64(curBw)*3)/4 {
-				c.bwDropCnt++
-				if c.bwDropCnt >= 3 {
-					curBw = c.bw.reset(c.roundCnt, c.roundBwHi)
-					c.bwDropCnt = 0
-					bwContracted = true
-				}
+func (c *coreState) finishRound(in *ackIn) {
+	measured := c.bw.get()
+	if c.mode == modeStartup {
+		queued := !c.isQueueLow(in.srttUs)
+		heavyLoss := (queued && c.roundLosses >= 4 && uint64(c.roundLosses)*100 >= uint64(c.roundDelivered)*5) ||
+			(c.roundLosses >= 8 && uint64(c.roundLosses)*100 >= uint64(c.roundDelivered)*15)
+		if measured != 0 && !in.isAppLimited {
+			if uint64(measured)*4 >= uint64(c.startupBaseline)*5 {
+				c.startupBaseline = measured
+				c.stalledRounds = 0
 			} else {
-				c.bwDropCnt = 0
+				c.stalledRounds++
 			}
 		}
-		if c.mode >= modeCruise {
-			c.roundBwHi = 0
+		severeQueue := c.round >= 4 && c.minRTTUs > 0 && uint64(in.srttUs)*4 > uint64(c.minRTTUs)*9 &&
+			uint64(in.srttUs) > uint64(c.minRTTUs)+35000
+		if in.ecn || heavyLoss || severeQueue || c.stalledRounds >= 3 || (queued && c.stalledRounds >= 2) {
+			c.mode = modeProbe
+			c.targetRate = measured
+			if heavyLoss || in.ecn {
+				c.targetRate = scaleRate(measured, 88)
+			}
+			c.stalledRounds = 0
 		}
-		if c.mode != modeStartup {
-			c.roundDelivered = 0
-			c.roundLosses = 0
+	} else if c.mode == modeProbe && !in.isAppLimited && c.roundPeak > 0 {
+		if c.probeRounds < 255 {
+			c.probeRounds++
 		}
-	}
-
-	if in.rsDelivered > 0 {
-		d := uint32(c.roundDelivered) + in.rsDelivered
-		c.roundDelivered = uint16(min(d, u16Max))
-	}
-	if in.rsLosses > 0 {
-		l := uint32(c.roundLosses) + uint32(in.rsLosses)
-		c.roundLosses = uint16(min(l, u16Max))
-	}
-
-	if (in.rsDelivered == 0 && in.rsDeliveredBytes == 0) || in.rsIntervalUs <= 0 {
-		return bwContracted
-	}
-
-	deliveredBytes := in.rsDeliveredBytes
-	if deliveredBytes == 0 {
-		deliveredBytes = uint64(in.rsDelivered) * uint64(mss)
-	}
-	bwSample := (deliveredBytes * bwUsecNum) / uint64(uint32(in.rsIntervalUs))
-	if bwSample == 0 && deliveredBytes > 0 {
-		bwSample = 1
-	}
-	if bwSample > uint64(u32Max) {
-		bwSample = uint64(u32Max)
-	}
-
-	if c.mode >= modeCruise && !in.isAppLimited {
-		if uint32(bwSample) > c.roundBwHi {
-			c.roundBwHi = uint32(bwSample)
+		if c.roundLosses == 0 {
+			if c.cleanRounds < 255 {
+				c.cleanRounds++
+			}
+			if c.cleanRounds >= 3 {
+				c.lossStreak = 0
+			}
+		} else {
+			c.cleanRounds = 0
 		}
-
-		if curBw > 0 &&
-			c.isAckQueued(in) &&
-			bwSample < (uint64(curBw)*7)/10 &&
-			((in.rsLosses >= 4 &&
-				uint64(uint32(in.rsLosses))*100 >= uint64(max(in.rsDelivered, 1))*5) ||
-				(c.roundLosses >= 4 &&
-					c.roundDelivered >= 20 &&
-					uint32(c.roundLosses)*100 >= uint32(c.roundDelivered)*5)) {
-			c.bw.reset(c.roundCnt, uint32(bwSample))
-			c.bwDropCnt = 0
-			return true
+		// Consecutive delivery shortfalls under queue pressure indicate a smaller pipe.
+		if !c.isQueueLow(in.srttUs) && uint64(c.roundPeak)*100 < uint64(measured)*85 {
+			c.stalledRounds++
+			if c.stalledRounds >= 2 {
+				c.cancelProbe()
+				c.targetRate = min(c.targetRate, c.roundPeak)
+				c.bw.reset(c.round, c.roundPeak)
+				c.preLossRate = 0
+				c.stalledRounds = 0
+			}
+		} else {
+			c.stalledRounds = 0
 		}
 	}
-
-	if !in.isAppLimited || uint32(bwSample) >= curBw {
-		c.bw.runningMax(bwWinRounds, c.roundCnt, uint32(bwSample))
-	}
-
-	return bwContracted
+	c.roundPeak, c.roundDelivered, c.roundLosses = 0, 0, 0
 }
 
-func (c *coreState) updateMinRTT(params *coreParams, in *ackIn, curMs uint32) {
-	srtt := in.srttUs
-	expired := false
-	if (c.flags & flagHasRTT) != 0 {
-		age := int32(curMs - c.minRTTStampMs)
-		expired = age >= int32(params.probeRTTIntervalMs)
+func (c *coreState) cancelProbe() {
+	if c.probeActive {
+		c.targetRate = c.safeRate
+		c.probeActive = false
 	}
+}
 
-	if in.rsRTTUs > 0 {
-		rtt := uint32(in.rsRTTUs)
-		if (c.flags&flagHasRTT) == 0 || rtt <= c.minRTTUs {
-			c.minRTTUs = rtt
-			c.minRTTStampMs = curMs
-			c.flags |= flagHasRTT
-			return
-		}
-		if c.mode != modeProbeRTT && expired && uint64(rtt) <= (uint64(c.minRTTUs)*5)/4 {
-			c.minRTTUs = rtt
-			c.minRTTStampMs = curMs
-			return
-		}
-	} else if (c.flags&flagHasRTT) == 0 && srtt > 0 {
-		c.minRTTUs = srtt
-		c.minRTTStampMs = curMs
-		c.flags |= flagHasRTT
+func (c *coreState) advanceProbe(in *ackIn, sample uint32) {
+	if in.caState >= caCWR || c.stalledRounds > 0 || in.rsLosses > 0 {
+		c.cancelProbe()
 		return
 	}
-
-	if expired && c.mode == modeCruise &&
-		in.caState < caCWR &&
-		(c.flags&flagIdleRestart) == 0 &&
-		uint64(srtt) > (uint64(c.minRTTUs)*5)/4 {
-		c.savedCwnd = in.cwnd
-		c.mode = modeProbeRTT
-		c.flags &^= flagProbeRTTArmed | flagProbeRTTDrained | flagProbeRTTAborted
-		c.probeRTTDoneMs = curMs + 1000
-		c.probeRTTMinUs = 0
-	}
-}
-
-func (c *coreState) checkStartupDone(in *ackIn, curMs uint32) {
-	if c.mode != modeStartup || (c.flags&flagRoundStart) == 0 {
+	now := nowMs(in.nowUs)
+	rttMs := max(in.srttUs/1000, 1)
+	flat := c.isQueueLow(in.srttUs) && (in.rsRTTUs <= 0 || c.isQueueLow(uint32(in.rsRTTUs)))
+	expired := int32(now-c.probeDeadline) >= 0
+	if c.probeActive {
+		if int32(now-c.probeDeadline) <= 0 && flat && !in.isAppLimited && in.rsRTTUs > 0 &&
+			int32(in.priorDelivered-c.probeDelivered) >= 0 &&
+			uint64(sample) > uint64(c.safeRate)+uint64(c.safeRate>>8) {
+			c.targetRate = min(sample, c.targetRate)
+			c.probeActive = false
+			c.probeStep = min(c.probeStep+1, 5)
+		} else if expired || !flat || in.isAppLimited {
+			c.cancelProbe()
+			c.probeStep = max(c.probeStep-1, 0)
+			c.probeDeadline = now + rttMs
+			c.probeCooldown = true
+		}
 		return
 	}
-	curBw := c.bw.get()
-	heavyLoss := c.roundLosses >= 4 &&
-		uint32(c.roundLosses)*100 >= uint32(max(c.roundDelivered, 1))*5 &&
-		!c.isQueueLow(in.srttUs)
-
-	severeQueue := c.roundCnt >= 4 &&
-		(c.flags&flagHasRTT) != 0 &&
-		c.minRTTUs > 0 &&
-		uint64(in.srttUs) > (uint64(c.minRTTUs)*5)/2 &&
-		(in.srttUs-c.minRTTUs) > delayBrakeMinQueueUs
-
-	if curBw > 0 && !in.isAppLimited {
-		thresh := (uint64(c.fullBw) * 5) >> 2
-		if uint64(curBw) >= thresh {
-			c.fullBw = curBw
-			c.fullBwCnt = 0
-		} else {
-			c.fullBwCnt++
-			if uint32(c.fullBwCnt) >= fullBwRounds {
-				c.flags |= flagFullBwReached
-			}
-		}
+	if in.isAppLimited || in.ackedPackets == 0 || in.rsRTTUs <= 0 {
+		return
 	}
-
-	c.roundDelivered = 0
-	c.roundLosses = 0
-
-	if (c.flags&flagFullBwReached) != 0 || heavyLoss || severeQueue {
-		bdp := c.bdpPkts(in.mss)
-		if heavyLoss {
-			c.lastMaxCwnd = max(bdp, uint32((uint64(in.cwnd)*uint64(betaCubic))>>10))
-		} else {
-			c.lastMaxCwnd = max(bdp, in.cwnd)
+	if !flat && c.probeRounds >= 3 && c.prevSRTTUs > 0 &&
+		uint64(in.srttUs) > uint64(c.minRTTUs)*2 &&
+		uint64(in.srttUs) > uint64(c.prevSRTTUs)+max(uint64(c.minRTTUs)/16, 1000) &&
+		uint32(in.rsRTTUs) > in.srttUs {
+		c.contesting = true
+	}
+	if !c.contesting && uint64(in.srttUs)*100 > uint64(c.minRTTUs)*holdDelayPercent && c.minRTTUs > 0 {
+		if measured := c.bw.get(); measured > 0 {
+			c.targetRate = min(c.targetRate, measured)
 		}
-		c.enterDrain(in.cwnd, in.mss, in.srttUs, curMs)
+		return
+	}
+	if c.probeCooldown && !expired {
+		return
+	}
+	c.probeCooldown = false
+	if c.targetRate == 0 {
+		c.targetRate = c.bw.get()
+	}
+	if c.targetRate == 0 {
+		return
+	}
+	if flat && c.preLossRate > c.targetRate && c.lossStreak < 2 {
+		gap := uint64(c.preLossRate - c.targetRate)
+		flight := uint64(max(in.cwnd, c.bdpPkts(in.mss)))
+		increase := min(gap, max(1, gap*uint64(in.ackedPackets)*2/flight))
+		c.targetRate += uint32(increase)
+		return
+	}
+	if !flat || c.contesting || c.sawFlatLoss {
+		c.advanceContinuousProbe(in, flat)
+		return
+	}
+	steps := [...]uint32{6, 12, 24, 48, 56, 64}
+	increase := max(uint64(c.targetRate)*uint64(steps[c.probeStep])>>gainShift, 1)
+	candidate := uint32(min(uint64(c.targetRate)+increase, uint64(u32Max)))
+	if candidate > c.targetRate {
+		c.safeRate, c.targetRate = c.targetRate, candidate
+		c.probeDelivered = in.delivered
+		c.probeDeadline = now + 2*rttMs
+		c.probeActive = true
 	}
 }
 
-func (c *coreState) checkDrainDone(in *ackIn, curMs uint32, cwnd uint32) uint32 {
-	if c.mode != modeDrain {
-		return cwnd
+// Once a flow sees persistent loss or competes for a standing queue, spread
+// probe traffic across ACKs instead of sending a short burst above target.
+func (c *coreState) advanceContinuousProbe(in *ackIn, flat bool) {
+	flight := uint64(max(in.cwnd, c.bdpPkts(in.mss)))
+	measured := uint64(c.bw.get())
+	gain := uint64(64)
+	capRate := measured * 320 >> gainShift
+	if flat && c.lossStreak >= 2 {
+		gain = 6
+	} else if flat && c.cleanRounds >= 3 {
+		gain = 128
 	}
-	bdp := c.bdpPkts(in.mss)
-	timedOut := int32(curMs-c.probeRTTDoneMs) >= 0
-	if in.packetsInFlight <= bdp || timedOut {
-		anchor := max(bdp, 4)
-		if timedOut && in.packetsInFlight > anchor {
-			anchor = min(cwnd, in.packetsInFlight)
+	if c.contesting {
+		rtt := uint64(max(c.minRTTUs, 1000))
+		packetRate := uint64(safeMSS(in.mss)) * bwUsecNum / rtt
+		capRate = max(measured*312>>gainShift, measured+16*packetRate)
+		if !flat {
+			gain = 8
+			increase := 8 * packetRate * uint64(in.ackedPackets) / flight
+			rate := uint64(c.targetRate)
+			next := rate + max(1, increase, (rate*gain>>gainShift)*uint64(in.ackedPackets)/flight)
+			c.targetRate = uint32(min(next, capRate, uint64(u32Max)))
+			return
 		}
-		c.enterCruise(anchor, in.mss)
-		return anchor
 	}
-	return cwnd
+	rate := uint64(c.targetRate)
+	increase := max(1, (rate*gain>>gainShift)*uint64(in.ackedPackets)/flight)
+	c.targetRate = uint32(min(rate+increase, max(rate, capRate), uint64(u32Max)))
 }
 
-func (c *coreState) resetProbeRTTState() {
-	c.mode = modeCruise
-	c.flags &^= flagProbeRTTArmed | flagProbeRTTDrained
-	c.lastRTTUs = 0
-	c.prevSrttUs = 0
-	c.epochStartMs = 0
+func (c *coreState) updateRTT(in *ackIn) {
+	if in.rsRTTUs <= 0 || c.mode == modeProbeRTT {
+		return
+	}
+	now, rtt := nowMs(in.nowUs), uint32(in.rsRTTUs)
+	if c.minRTTUs == 0 || rtt <= c.minRTTUs {
+		c.minRTTUs, c.minRTTStampMs = rtt, now
+		return
+	}
+	if c.mode != modeProbe || in.caState >= caCWR || now-c.minRTTStampMs < 10000 {
+		return
+	}
+	if c.isQueueLow(rtt) && c.isQueueLow(in.srttUs) {
+		c.minRTTStampMs = now
+		return
+	}
+	if in.isAppLimited {
+		return
+	}
+	c.cancelProbe()
+	c.mode = modeProbeRTT
+	c.savedCwnd = in.cwnd
+	c.refreshMinRTT = 0
+	c.refreshDrained, c.refreshArmed = false, false
+	c.refreshDeadline = now + max(160, 2*(in.srttUs/1000))
 }
 
-func (c *coreState) checkProbeRTTDone(params *coreParams, in *ackIn, curMs uint32, cwnd uint32) uint32 {
-	if c.mode != modeProbeRTT {
-		return cwnd
+func (c *coreState) refreshRTT(in *ackIn) uint32 {
+	now := nowMs(in.nowUs)
+	target := max(minCwndPackets, c.bdpPkts(in.mss)/2)
+	if in.packetsInFlight <= target {
+		c.refreshDrained = true
 	}
-	bdp := c.bdpPkts(in.mss)
-	probeTarget := max(uint32(4), bdp/2)
-
-	if in.packetsInFlight <= probeTarget {
-		c.flags |= flagProbeRTTDrained
-	}
-
-	if (c.flags&flagProbeRTTDrained) != 0 && in.rsRTTUs > 0 {
+	if c.refreshDrained && in.rsRTTUs > 0 {
 		rtt := uint32(in.rsRTTUs)
-		if c.probeRTTMinUs == 0 || rtt < c.probeRTTMinUs {
-			c.probeRTTMinUs = rtt
+		if c.refreshMinRTT == 0 || rtt < c.refreshMinRTT {
+			c.refreshMinRTT = rtt
 		}
 	}
-
-	if (c.flags & flagProbeRTTArmed) == 0 {
-		drainTimedOut := int32(curMs-c.probeRTTDoneMs) >= 0
-		if (c.flags&flagProbeRTTDrained) != 0 || drainTimedOut {
-			rttMs := uint32(10)
-			if in.srttUs > 0 {
-				rttMs = (in.srttUs + 999) / 1000
-			}
-			c.probeRTTDoneMs = curMs + max(params.probeRTTDurationMs, rttMs)
-			c.flags |= flagProbeRTTArmed
+	expired := int32(now-c.refreshDeadline) >= 0
+	if !c.refreshArmed {
+		if c.refreshDrained || expired {
+			c.refreshArmed = true
+			c.refreshDeadline = now + max(160, (in.srttUs+999)/1000)
 		}
-		return max(probeTarget, min(cwnd, in.packetsInFlight+in.ackedSacked))
+		return max(target, min(in.cwnd, in.packetsInFlight+in.ackedPackets))
 	}
-
-	if int32(curMs-c.probeRTTDoneMs) >= 0 {
-		if (c.flags&flagProbeRTTDrained) != 0 && c.probeRTTMinUs > 0 {
-			c.minRTTUs = c.probeRTTMinUs
-			c.flags |= flagHasRTT
-		} else if in.rsRTTUs > 0 && uint32(in.rsRTTUs) < c.minRTTUs {
-			c.minRTTUs = uint32(in.rsRTTUs)
+	if expired {
+		if c.refreshMinRTT > 0 {
+			c.minRTTUs = c.refreshMinRTT
 		}
-		c.minRTTStampMs = curMs
-		c.resetProbeRTTState()
-		return max(cwnd, c.savedCwnd)
+		c.minRTTStampMs = now
+		c.mode = modeProbe
+		return max(in.cwnd, c.savedCwnd)
 	}
-	return probeTarget
+	return target
 }
 
-func (c *coreState) cubicUpdate(params *coreParams, in *ackIn, curMs uint32) uint32 {
-	cwnd := in.cwnd
-	acked := max(in.ackedSacked, 1)
-	bdp := c.bdpPkts(in.mss)
-
-	c.ackCnt += acked
-
-	if c.epochStartMs == 0 {
-		c.epochStartMs = curMs
-		c.ackCnt = acked
-		c.tcpCwnd = cwnd
-
-		if c.lastMaxCwnd <= cwnd {
-			c.bicK = 0
-			c.bicOriginPoint = cwnd
-		} else {
-			diff := uint64(c.lastMaxCwnd - cwnd)
-			cubeFactor := (uint64(1) << 40) / uint64(cCubic)
-			c.bicK = cbrt64(cubeFactor * diff)
-			c.bicOriginPoint = c.lastMaxCwnd
-		}
-	}
-
-	elapsedMs := uint64(uint32(curMs - c.epochStartMs))
-	rttUs := uint64(in.srttUs)
-	if (c.flags & flagHasRTT) != 0 {
-		rttUs = uint64(c.minRTTUs)
-	}
-	tTicks := ((elapsedMs*1000 + rttUs) << hzShift) / 1000000
-
-	var offs uint64
-	if tTicks < uint64(c.bicK) {
-		offs = uint64(c.bicK) - tTicks
-	} else {
-		offs = tTicks - uint64(c.bicK)
-	}
-	if offs > 1048576 {
-		offs = 1048576
-	}
-
-	cube := (offs * offs * offs) >> 20
-	delta := (cube * uint64(cCubic)) >> 20
-
-	var bicTarget uint32
-	if tTicks < uint64(c.bicK) {
-		if uint64(c.bicOriginPoint) > delta {
-			bicTarget = uint32(uint64(c.bicOriginPoint) - delta)
-		} else {
-			bicTarget = 1
-		}
-	} else {
-		sum := uint64(c.bicOriginPoint) + delta
-		if sum > uint64(u32Max) {
-			bicTarget = u32Max
-		} else {
-			bicTarget = uint32(sum)
-		}
-	}
-
-	target := bicTarget
-	if cwnd < bdp && c.isQueueLow(in.srttUs) {
-		target = max(target, bdp)
-	}
-
-	var cnt uint32
-	if target > cwnd {
-		cnt = max(cwnd/(target-cwnd), 2)
-	} else {
-		cnt = 100 * max(cwnd, 1)
-	}
-
-	if params.tcpFriendliness {
-		renoDelta := max(uint32((uint64(cwnd)*15)>>3), 1)
-		for c.ackCnt >= renoDelta {
-			c.ackCnt -= renoDelta
-			c.tcpCwnd++
-		}
-		if c.tcpCwnd > cwnd {
-			maxCnt := max(cwnd/(c.tcpCwnd-cwnd), 2)
-			if cnt > maxCnt {
-				cnt = maxCnt
-			}
-		}
-	}
-
-	if c.isDelayBraked(params, in.srttUs) {
-		cnt = max(cnt, 4*max(cwnd, 1))
-	}
-
-	return cnt
+func scaleRate(value, percent uint32) uint32 {
+	return uint32(uint64(value) * uint64(percent) / 100)
 }
 
-func advanceCwndCnt(cwnd, cwndCnt *uint32, acked, cnt uint32) {
-	if cnt == 0 {
-		cnt = 1
+func (c *coreState) ssthresh(cwnd, mss, srttUs uint32, queued bool) uint32 {
+	bdp := c.bdpPkts(mss)
+	flat := !queued && c.isQueueLow(srttUs)
+	if c.mode == modeStartup && flat {
+		return max(cwnd, bdp)
 	}
-	if *cwndCnt >= cnt {
-		*cwndCnt = 0
+	if c.mode != modeStartup && !c.episodeCut {
+		c.cancelProbe()
+		c.probeStep = 0
+		measured := c.bw.get()
+		current := c.targetRate
+		if current == 0 {
+			current = measured
+		}
+		if flat {
+			c.preLossRate = max(c.preLossRate, current)
+			c.sawFlatLoss = true
+			c.cleanRounds = 0
+			c.lossStreak = min(c.lossStreak+1, 15)
+			c.targetRate = max(scaleRate(current, 95), scaleRate(measured, 95))
+		} else {
+			if measured > 0 {
+				current = min(current, measured)
+			}
+			c.targetRate = scaleRate(current, 88)
+			c.preLossRate = 0
+			c.lossStreak = 0
+			c.cleanRounds = 0
+			c.contesting = c.contesting || c.probeRounds >= 2
+		}
+		c.episodeCut = true
 	}
-	total := *cwndCnt + acked
-	if total >= cnt {
-		inc := min(total/cnt, acked)
-		*cwnd += inc
-		*cwndCnt = total % cnt
-	} else {
-		*cwndCnt = total
+	if flat {
+		floor := min(uint64(cwnd), uint64(bdp)+uint64(bdp)/8+4)
+		return max(minCwndPackets, scaleRate(cwnd, 95), uint32(floor))
 	}
+	return max(minCwndPackets, scaleRate(cwnd, 88))
 }
 
-func (c *coreState) updatePacingRate(params *coreParams, in *ackIn, newCwnd uint32) uint64 {
-	bw64 := c.bw.get()
-	gain := c.pacingGainQ8(params, in.srttUs)
-	refRTT := in.srttUs
-	if refRTT == 0 {
-		if (c.flags & flagHasRTT) != 0 {
-			refRTT = c.minRTTUs
-		} else {
-			refRTT = uint32(usecPerMsec)
-		}
-	}
-	bwRate := bwToRateBps(bw64, gain, in.maxPacingRate)
-	cwndRate := cwndToRateBps(newCwnd, in.mss, refRTT, gain, in.maxPacingRate)
-
-	var rate uint64
-	switch c.mode {
-	case modeStartup:
-		rate = max(bwRate, cwndRate)
-		if in.currentPacingRate > rate {
-			rate = in.currentPacingRate
-		}
-	case modeDrain, modeProbeRTT:
-		if bwRate > 0 {
-			rate = bwRate
-		} else {
-			rate = cwndRate
-		}
-	default:
-		if in.caState >= caCWR {
-			if in.caState == caLoss || c.isAckQueued(in) {
-				if bwRate > 0 {
-					rate = min(bwRate, cwndRate)
-				} else {
-					rate = cwndRate
-				}
-			} else if bwRate > 0 {
-				rate = bwRate
-			} else {
-				rate = cwndRate
-			}
-		} else if bwRate > 0 &&
-			(c.bwDropCnt > 0 || (c.isAckQueued(in) && uint64(newCwnd) > 2*uint64(c.bdpPkts(in.mss)))) {
-			rate = bwRate
-		} else {
-			rate = max(bwRate, cwndRate)
-			if bwRate > 0 {
-				ceiling := (bwRate * 5) >> 2
-				if rate > ceiling {
-					rate = ceiling
-				}
-			}
-		}
-	}
-
-	if in.maxPacingRate > 0 && rate > in.maxPacingRate {
-		rate = in.maxPacingRate
-	}
-	return max(rate, 1)
-}
-
-func (c *coreState) init(nowUs uint64, srttUs, cwnd, mss uint32, maxPacingRate uint64, params *coreParams) uint64 {
-	*c = coreState{}
-	rtt := srttUs
-	if rtt == 0 {
-		rtt = uint32(usecPerMsec)
-	}
-	c.mode = modeStartup
-	c.minRTTStampMs = nowMs(nowUs)
-	if srttUs > 0 {
-		c.minRTTUs = srttUs
-		c.flags |= flagHasRTT
-	}
-	c.savedCwnd = cwnd
-	c.tcpCwnd = cwnd
-
-	return cwndToRateBps(max(cwnd, 2), mss, rtt, params.startupGain, maxPacingRate)
-}
-
-func (c *coreState) onAck(params *coreParams, in *ackIn, out *ackOut) {
-	curMs := nowMs(in.nowUs)
-	cwnd := in.cwnd
-	cwndCnt := in.cwndCnt
-	acked := in.ackedSacked
-
-	if c.roundCnt == 0 && c.nextRTTDelivered == 0 {
-		c.nextRTTDelivered = in.delivered
-	}
-
-	bwContracted := c.updateBwAndRound(in)
-
-	if (c.flags & flagProbeRTTAborted) != 0 {
-		c.minRTTStampMs = curMs
-		c.flags &^= flagProbeRTTAborted
-	}
-	if c.mode == modeProbeRTT && in.caState >= caCWR {
-		c.resetProbeRTTState()
-		c.savedCwnd = cwnd
-		c.minRTTStampMs = curMs
-	}
-
-	if c.mode == modeCruise && in.rsRTTUs > 0 {
-		c.lastRTTUs = uint32(in.rsRTTUs)
-	}
-
-	c.updateMinRTT(params, in, curMs)
-
-	if (c.flags&flagIdleRestart) != 0 && acked > 0 {
-		c.flags &^= flagIdleRestart
-		if c.mode == modeCruise && c.epochStartMs != 0 {
-			c.lastMaxCwnd = max(c.lastMaxCwnd, cwnd)
-			c.epochStartMs = 0
-		}
-	}
-
-	switch c.mode {
-	case modeStartup:
-		c.checkStartupDone(in, curMs)
-	case modeDrain:
-		cwnd = c.checkDrainDone(in, curMs, cwnd)
-	}
-
-	if in.caState == caLoss {
-		if acked > 0 && cwnd < in.ssthresh {
-			cwnd = min(cwnd+acked, in.ssthresh)
-		}
-	} else if in.caState == caRecovery || in.caState == caCWR {
-		if c.mode == modeStartup {
-			bdp := c.bdpPkts(in.mss)
-			target := uint32((uint64(bdp)*uint64(params.startupGain))>>gainShift) + 4
-			if c.bw.get() == 0 {
-				target = cwnd + acked
-			}
-			if c.isQueueLow(in.srttUs) {
-				if cwnd < target {
-					cwnd = min(cwnd+acked, target)
-				}
-			} else if cwnd < target {
-				cwnd = min(target, max(cwnd, in.packetsInFlight+acked))
-			}
-		} else {
-			bdp := c.bdpPkts(in.mss)
-			target := max(in.ssthresh, 2)
-			floorCap := bdp + (bdp >> 3) + 4
-			queuedOrShrunk := bwContracted || c.isAckQueued(in)
-
-			if bwContracted && c.mode == modeCruise {
-				capCwnd := max(bdp, 4)
-				cwndCnt = 0
-				target = min(target, capCwnd)
-				cwnd = min(cwnd, capCwnd)
-				c.lastMaxCwnd = capCwnd
-				c.tcpCwnd = capCwnd
-				c.epochStartMs = 0
-			} else if c.lastMaxCwnd > 0 &&
-				target > c.lastMaxCwnd &&
-				(c.isAckQueued(in) || cwnd > c.lastMaxCwnd) {
-				target = max(c.lastMaxCwnd, 2)
-			}
-
-			if !queuedOrShrunk && in.caState != caLoss &&
-				c.mode == modeCruise && bdp > 2 && target < floorCap {
-				target = floorCap
-			}
-
-			if cwnd > target && acked > 0 {
-				gap := cwnd - target
-				flight := max(in.packetsInFlight, 1)
-				dec := uint32((uint64(acked) * uint64(gap)) / uint64(flight))
-				cwndCnt = 0
-				if dec == 0 {
-					dec = 1
-				}
-				if cwnd > target+dec {
-					cwnd -= dec
-				} else {
-					cwnd = target
-				}
-			} else if c.mode == modeCruise &&
-				!queuedOrShrunk &&
-				in.caState != caLoss &&
-				acked > 0 &&
-				(in.isCwndLimited || !in.isAppLimited) {
-				cnt := c.cubicUpdate(params, in, curMs)
-				advanceCwndCnt(&cwnd, &cwndCnt, acked, cnt)
-			} else {
-				cwndCnt = 0
-			}
-		}
+func (c *coreState) onStateChange(state caState, nowUs uint64) {
+	if state < caCWR {
+		c.episodeCut = false
 	} else if c.mode == modeProbeRTT {
-		cwnd = c.checkProbeRTTDone(params, in, curMs, cwnd)
-	} else if c.mode == modeStartup {
-		if acked > 0 {
-			bdp := c.bdpPkts(in.mss)
-			var target uint32
-			if c.bw.get() == 0 ||
-				(in.delivered <= 20 && (!in.isAppLimited || in.isCwndLimited || in.packetsInFlight >= (cwnd>>1))) {
-				if !in.isAppLimited || in.isCwndLimited || in.packetsInFlight >= (cwnd>>1) {
-					target = cwnd + acked
-				} else {
-					target = cwnd
-				}
-			} else {
-				target = uint32((uint64(bdp)*uint64(params.startupGain))>>gainShift) + 4
+		c.mode = modeProbe
+		c.minRTTStampMs = nowMs(nowUs)
+	}
+}
+
+func (c *coreState) onIdle() {
+	c.cancelProbe()
+	c.probeCooldown = false
+}
+
+func (c *coreState) updatePacingRate(in *ackIn, cwnd uint32) uint64 {
+	rtt := in.srttUs
+	if rtt == 0 {
+		rtt = defaultInitRTTUs
+	}
+	measured := c.bw.get()
+	switch c.mode {
+	case modeStartup:
+		rate := max(bwToRateBps(measured, startupGain, 0), cwndToRateBps(cwnd, in.mss, rtt, startupGain, 0))
+		if in.caState < caCWR || c.isQueueLow(in.srttUs) && !in.ecn {
+			return max(rate, in.currentPacingRate)
+		}
+		return cwndToRateBps(cwnd, in.mss, rtt, steadyGain, 0)
+	case modeProbeRTT:
+		if measured > 0 {
+			return bwToRateBps(measured, probeRTTGain, 0)
+		}
+		return cwndToRateBps(cwnd, in.mss, rtt, probeRTTGain, 0)
+	default:
+		rate := c.targetRate
+		if rate == 0 {
+			return cwndToRateBps(cwnd, in.mss, rtt, steadyGain, 0)
+		}
+		gain := steadyGain
+		if !c.contesting && in.caState < caCWR && uint64(rtt) > uint64(c.minRTTUs)*2 &&
+			uint64(rtt) > uint64(c.minRTTUs)+20000 && c.minRTTUs != 0 {
+			gain = 244
+		}
+		return bwToRateBps(rate, gain, 0)
+	}
+}
+
+func (c *coreState) targetWindow(in *ackIn, bdp uint32) uint64 {
+	rtt := c.minRTTUs
+	if rtt == 0 {
+		rtt = in.srttUs
+	}
+	if in.srttUs > rtt {
+		gain := uint64(474)
+		if c.contesting {
+			gain = 1024
+		}
+		rtt = uint32(min(uint64(in.srttUs), uint64(rtt)*gain/256))
+	}
+	flight := uint64(rateToPackets(max(c.targetRate, c.bw.get()), rtt, in.mss))
+	headroom := flight / 8
+	if c.contesting {
+		headroom = flight / 4
+	}
+	return max(uint64(bdp), flight+max(4, headroom)+uint64(c.extraAcked))
+}
+
+func (c *coreState) onAck(in *ackIn, out *ackOut) {
+	sample, newRound := c.measure(in)
+	c.updateRTT(in)
+	c.roundDelivered += in.ackedPackets
+	c.roundLosses += uint32(max(0, in.rsLosses))
+	if !in.isAppLimited {
+		c.roundPeak = max(c.roundPeak, sample)
+	}
+	if newRound {
+		c.finishRound(in)
+		c.extraAcked /= 2
+	}
+	if sample > 0 && !in.isAppLimited {
+		expected := rateToPackets(c.bw.get(), uint32(in.rsIntervalUs), in.mss)
+		if in.ackedPackets > expected {
+			c.extraAcked = max(c.extraAcked, min(in.ackedPackets-expected, c.bdpPkts(in.mss)/4))
+		}
+	}
+	if c.mode == modeProbe {
+		c.advanceProbe(in, sample)
+		c.prevSRTTUs = in.srttUs
+	}
+	cwnd := uint64(in.cwnd)
+	acked := uint64(in.ackedPackets)
+	bdp := c.bdpPkts(in.mss)
+	active := !in.isAppLimited || in.isCwndLimited || in.packetsInFlight >= in.cwnd/2
+	switch {
+	case in.caState == caLoss:
+		if cwnd < uint64(in.ssthresh) {
+			cwnd = min(cwnd+acked, uint64(in.ssthresh))
+		}
+	case c.mode == modeProbeRTT:
+		cwnd = uint64(c.refreshRTT(in))
+	case c.mode == modeStartup:
+		if active && acked > 0 {
+			target := cwnd + acked
+			if c.bw.get() > 0 && in.delivered > 20 {
+				target = (uint64(bdp) * uint64(startupGain) >> gainShift) + 4
+			}
+			if in.caState >= caCWR && (!c.isQueueLow(in.srttUs) || in.ecn) {
+				target = uint64(in.ssthresh)
 			}
 			if cwnd < target {
 				cwnd = min(cwnd+acked, target)
 			}
 		}
-	} else if c.mode == modeDrain {
-		bdp := c.bdpPkts(in.mss)
-		cwnd = max(cwnd, max(bdp, 4))
-	} else {
-		if acked > 0 && (in.isCwndLimited || !in.isAppLimited) {
-			freshEpoch := c.epochStartMs == 0
-			cnt := c.cubicUpdate(params, in, curMs)
-			if freshEpoch {
-				cwndCnt = 0
-			}
-			advanceCwndCnt(&cwnd, &cwndCnt, acked, cnt)
+	case in.caState >= caCWR && (!c.isQueueLow(in.srttUs) || in.ecn):
+		target := uint64(in.ssthresh)
+		if cwnd > target {
+			decrease := max(1, acked*(cwnd-target)/uint64(max(in.packetsInFlight, 1)))
+			cwnd -= min(cwnd-target, decrease)
+		}
+	case active && acked > 0:
+		target := c.targetWindow(in, bdp)
+		if c.isQueueLow(in.srttUs) && c.stalledRounds == 0 {
+			cwnd = max(cwnd, uint64(bdp))
+		}
+		if cwnd < target {
+			cwnd = min(cwnd+acked, target)
+		} else if cwnd > target+max(uint64(bdp)/2, 8) {
+			cwnd -= min(acked, cwnd-target)
 		}
 	}
-
-	if in.cwndClamp > 0 {
-		cwnd = min(max(cwnd, 2), in.cwndClamp)
-	} else {
-		cwnd = max(cwnd, 2)
-	}
-
-	if c.mode == modeCruise {
-		if in.rsRTTUs > 0 {
-			c.lastRTTUs = uint32(in.rsRTTUs)
-		}
-		c.prevSrttUs = in.srttUs
-	}
-	c.caStatePrev = in.caState
-	if in.caState < caCWR {
-		c.flags &^= flagCongReduced
-	}
-
-	out.cwnd = cwnd
-	out.cwndCnt = cwndCnt
-	out.pacingRate = c.updatePacingRate(params, in, cwnd)
-}
-
-func (c *coreState) ssthresh(params *coreParams, cwnd, mss, srttUs uint32, state caState) uint32 {
-	bdp := c.bdpPkts(mss)
-	queueLow := state != caLoss &&
-		(c.flags&flagHasRTT) != 0 &&
-		c.minRTTUs > 0 &&
-		c.isQueueLow(srttUs)
-
-	if c.mode == modeStartup && state != caLoss {
-		if c.isQueueLow(srttUs) {
-			return max(2, max(cwnd, bdp))
-		}
-	}
-
-	if (c.flags & flagCongReduced) == 0 {
-		if !queueLow {
-			if params.fastConvergence && cwnd < c.lastMaxCwnd {
-				c.lastMaxCwnd = uint32((uint64(cwnd) * uint64(betaScale+betaCubic)) / uint64(2*betaScale))
-			} else {
-				c.lastMaxCwnd = cwnd
-			}
-			c.epochStartMs = 0
-		} else {
-			anchor := cwnd
-			if bdp > 2 {
-				anchor = bdp
-			}
-			if c.lastMaxCwnd < anchor {
-				c.lastMaxCwnd = anchor
-			}
-		}
-		c.flags |= flagCongReduced
-	}
-
-	cubicSS := max(uint32(2), uint32((uint64(cwnd)*uint64(betaCubic))/uint64(betaScale)))
-
-	if queueLow && bdp > 2 {
-		bdpHeadroom := bdp + (bdp >> 3) + 4
-		bdpFloor := min(cwnd, bdpHeadroom)
-		return max(cubicSS, max(2, bdpFloor))
-	}
-
-	return cubicSS
-}
-
-func (c *coreState) onStateChange(newState caState, cwnd uint32) {
-	if c.mode == modeProbeRTT && newState >= caCWR {
-		c.resetProbeRTTState()
-		c.savedCwnd = cwnd
-		c.flags |= flagProbeRTTAborted
-	}
-	switch {
-	case newState == caLoss:
-		c.epochStartMs = 0
-		c.savedCwnd = max(c.savedCwnd, cwnd)
-	case newState == caRecovery || newState == caCWR:
-		if c.caStatePrev < caCWR {
-			c.savedCwnd = cwnd
-		}
-	default:
-		if c.caStatePrev >= caCWR && c.mode == modeCruise && cwnd < c.savedCwnd {
-			c.epochStartMs = 0
-		}
-		c.flags &^= flagCongReduced
-	}
-	c.caStatePrev = newState
-}
-
-func (c *coreState) onTxStart(isAppLimited bool, maxPacingRate, currentPacingRate uint64) uint64 {
-	if !isAppLimited {
-		return currentPacingRate
-	}
-	c.flags |= flagIdleRestart
-	bw64 := c.bw.get()
-	if c.mode == modeStartup {
-		var startupRate uint64
-		if bw64 > 0 {
-			startupRate = bwToRateBps(bw64, defaultStartupGain, maxPacingRate)
-		}
-		return max(currentPacingRate, startupRate)
-	}
-	if c.mode == modeDrain {
-		return currentPacingRate
-	}
-	if bw64 > 0 {
-		rate := bwToRateBps(bw64, gainUnit, maxPacingRate)
-		if rate > 0 {
-			return rate
-		}
-	}
-	return currentPacingRate
-}
-
-func (c *coreState) undoCwnd(cwnd, priorCwnd uint32) uint32 {
-	restored := max(cwnd, max(priorCwnd, c.savedCwnd))
-	return max(restored, c.lastMaxCwnd)
+	out.cwnd = uint32(min(max(cwnd, minCwndPackets), uint64(max(in.cwndClamp, minCwndPackets))))
+	out.pacingRate = c.updatePacingRate(in, out.cwnd)
 }
