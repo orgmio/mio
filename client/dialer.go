@@ -110,10 +110,17 @@ func raceTransports(ctx context.Context, plan dialPlan, open func(context.Contex
 	}
 
 	start(plan.preferred)
-	timer := time.NewTimer(plan.delay)
-	defer timer.Stop()
-	backupTimer := timer.C
+	var timer *time.Timer
+	var backupTimer <-chan time.Time
 	pending := 1
+	if plan.delay == 0 {
+		start(plan.backup)
+		pending++
+	} else {
+		timer = time.NewTimer(plan.delay)
+		defer timer.Stop()
+		backupTimer = timer.C
+	}
 	var dialErr error
 	for pending > 0 {
 		select {

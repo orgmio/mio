@@ -10,9 +10,8 @@ const (
 	maxFirstProbeDelay = 10 * time.Second
 	minProbeInterval   = 10 * time.Minute
 	maxProbeInterval   = 30 * time.Minute
-	minFallbackDelay   = 250 * time.Millisecond
-	maxFallbackDelay   = time.Second
-	probeHeadStart     = 25 * time.Millisecond
+	minFallbackDelay   = 25 * time.Millisecond
+	maxFallbackDelay   = 300 * time.Millisecond
 )
 
 type transportChoice uint8
@@ -44,9 +43,12 @@ type dialPlan struct {
 }
 
 func (p *transportPolicy) plan(now time.Time) dialPlan {
-	delay := min(max(2*p.latency, minFallbackDelay), maxFallbackDelay)
-	if !p.nextProbe.IsZero() && now.After(p.nextProbe) {
-		delay = probeHeadStart
+	delay := min(max(p.latency+p.latency/2, minFallbackDelay), maxFallbackDelay)
+	if p.latency == 0 {
+		delay = maxFallbackDelay
+	}
+	if !p.nextProbe.IsZero() && !now.Before(p.nextProbe) {
+		delay = 0
 		p.scheduleProbe(now, minProbeInterval, maxProbeInterval)
 	}
 	backup := transportQUIC

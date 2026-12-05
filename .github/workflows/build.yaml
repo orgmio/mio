@@ -13,8 +13,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - tag: "CGO_ENABLED=0"
-            dickname: "linux-amd64"
           - tag: "GOAMD64=v4 CC=gcc"
             dickname: "linux-amd64v4-glibc"
           - tag: "GOAMD64=v3 CC=gcc"
@@ -27,8 +25,12 @@ jobs:
             dickname: "linux-amd64-glibc"
           - tag: "CC=musl-gcc"
             dickname: "linux-amd64-musl"
-          - tag: "CGO_ENABLED=0 GOARCH=arm64 GOARM64=v9.2"
-            dickname: "linux-arm64v9.2"
+          - tag: "CGO_ENABLED=0"
+            dickname: "linux-amd64"
+          - tag: "GOARCH=arm64 GOARM64=v9.2 CC=gcc"
+            dickname: "linux-arm64v9.2-glibc"
+          - tag: "GOARCH=arm64 CC=musl-gcc"
+            dickname: "linux-arm64-musl"
           - tag: "CGO_ENABLED=0 GOARCH=arm64"
             dickname: "linux-arm64"
           - tag: "GOOS=darwin GOARCH=arm64"
@@ -64,7 +66,7 @@ jobs:
         if: matrix.dickname == 'linux-amd64-musl'
         run: |
           sudo apt-get update
-          sudo apt-get install musl musl-dev musl-tools
+          sudo apt-get install musl musl-dev musl-tools aarch64-linux-musl-gcc gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Build!
         shell: bash
