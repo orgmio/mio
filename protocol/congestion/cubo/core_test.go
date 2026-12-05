@@ -42,15 +42,15 @@ func TestProbeRejectsPreProbeSamplesAndRestoresSafeRate(t *testing.T) {
 	c := coreState{mode: modeProbe, minRTTUs: 20_000, targetRate: 10_000}
 	in := ackIn{nowUs: usecPerSec, delivered: 50, ackedPackets: 10,
 		srttUs: 20_000, rsRTTUs: 20_000}
-	c.advanceProbe(&in, 10_000)
+	c.advanceProbe(&in, 10_000, true)
 	in.nowUs += 20_000
 	in.priorDelivered = 49
-	c.advanceProbe(&in, 20_000)
+	c.advanceProbe(&in, 20_000, false)
 	if !c.probeActive {
 		t.Fatal("a sample starting before the probe must not validate it")
 	}
 	in.nowUs += 21_000
-	c.advanceProbe(&in, 20_000)
+	c.advanceProbe(&in, 20_000, false)
 	if c.probeActive || c.targetRate != 10_000 {
 		t.Fatalf("expired probe should restore the safe rate, got %+v", c)
 	}
@@ -133,5 +133,35 @@ func TestLossOnlyEventUpdatesWindowAndPacing(t *testing.T) {
 
 	if !s.InRecovery() || s.cwnd != 28 || s.pacingRate != 8_800<<bwShift {
 		t.Fatalf("loss without an ACK should enter recovery and back off, got window %d rate %d", s.cwnd, s.pacingRate)
+	}
+}
+
+func TestStableHoldCapacity(t *testing.T) {
+	for _, capacity := range []uint64{450, 500} {
+		in := ackIn{nowUs: 1_000_000, srttUs: 20_000, rsRTTUs: 20_000, rsIntervalUs: 20_000, mss: 1250, cwnd: 1000, cwndClamp: 100_000, ssthresh: infiniteSsthresh}
+		var c coreState
+		delivery := uint64(450 * 125_000)
+		c.init(in.nowUs, 10_000, in.cwnd, in.mss)
+		c.mode, c.targetRate = modeProbe, uint32(delivery>>bwShift)
+		var total uint64
+		for round := range 64 {
+			in.nowUs += uint64(in.srttUs)
+			in.priorDelivered = in.delivered
+			in.ackedPackets = uint32(delivery / 62500)
+			in.rsDeliveredBytes = uint64(in.ackedPackets) * uint64(in.mss)
+			in.delivered += in.ackedPackets
+			in.packetsInFlight = in.ackedPackets
+			var out ackOut
+			c.onAck(&in, &out)
+			in.cwnd = out.cwnd
+			delivery = min(out.pacingRate, capacity*125_000)
+			if round >= 48 {
+				total += delivery
+			}
+		}
+		if total/16 < capacity*124_000 || uint64(c.targetRate) > capacity*125_000*104/(100<<bwShift) {
+			t.Fatalf("capacity %d Mbps: delivered %.2f Mbps, target %d", capacity, float64(total)/16/125000, c.targetRate)
+		}
+		t.Logf("capacity %d Mbps: delivered %.2f Mbps", capacity, float64(total)/16/125000)
 	}
 }

@@ -1,3 +1,4 @@
+// Package config 读取并校验 MIO 客户端和服务端的 TOML 配置。
 package config
 
 import (

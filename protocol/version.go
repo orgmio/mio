@@ -4,7 +4,7 @@ import "strings"
 
 // 这里是 mio 的协议版本。
 
-const Version = "2.0.2"
+const Version = "2.0.3"
 
 var kdfVersion = protocolKDFVersion(Version)
 

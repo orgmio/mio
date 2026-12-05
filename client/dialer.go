@@ -1,8 +1,12 @@
+// Package client 提供 MIO 客户端拨号器和 SOCKS5 代理入口。
+//
+// 使用 [NewDialer] 创建可复用的拨号器，通过 [Dialer.Dial] 连接 TCP 目标，
+// 或通过 [Dialer.ListenUDP] 建立 UDP 关联。使用完毕后调用 [Dialer.Close]。
+// 需要本地 SOCKS5 监听端口时，使用 [NewSOCKS5]。
 package client
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -15,13 +19,6 @@ import (
 
 const dialTimeLimit = 25 * time.Second
 
-type dialResult struct {
-	transport transportChoice
-	conn      net.Conn
-	elapsed   time.Duration
-	err       error
-}
-
 type quicDialAttempt struct {
 	done    chan struct{}
 	session *quicSession
@@ -29,7 +26,7 @@ type quicDialAttempt struct {
 }
 
 // Dialer 最初使用 TCP，让首选传输先尝试打开请求所需的流。
-// 只有备用传输先成功打开流时，才会采用备用传输。
+// TCP 使用期间定期验证 QUIC 会话，成功后用于后续请求。
 type Dialer struct {
 	peer      protocol.Peer
 	tcp       *tcpPool
@@ -38,10 +35,13 @@ type Dialer struct {
 	cancel    context.CancelFunc
 	early     atomic.Bool
 
-	mu       sync.Mutex
-	policy   transportPolicy
-	quic     *quicSession
-	quicDial *quicDialAttempt
+	mu         sync.Mutex
+	retryDelay time.Duration
+	retryTimer *time.Timer
+	slowOpens  int
+	standby    *quicSession
+	quic       *quicSession
+	quicDial   *quicDialAttempt
 }
 
 func NewDialer(peer protocol.Peer) *Dialer {
@@ -67,103 +67,8 @@ func (d *Dialer) dial(ctx context.Context, request protocol.StreamRequest) (net.
 	}
 	switch d.transport {
 	case config.TransportTCP:
-		return d.dialStream(ctx, transportTCP, request)
-	case config.TransportUDP:
-		return d.dialStream(ctx, transportQUIC, request)
-	}
-
-	d.mu.Lock()
-	plan := d.policy.plan(time.Now())
-	d.mu.Unlock()
-	result, err := raceTransports(ctx, plan, func(ctx context.Context, transport transportChoice) (net.Conn, error) {
-		return d.dialStream(ctx, transport, request)
-	})
-	if err != nil {
-		return nil, err
-	}
-	d.mu.Lock()
-	changed := d.ctx.Err() == nil && d.policy.recordSuccess(time.Now(), plan.generation, result.transport, result.elapsed)
-	d.mu.Unlock()
-	if changed {
-		slog.InfoContext(ctx, "outbound/mio: transport selected", "transport", result.transport, "elapsed", result.elapsed)
-	}
-	return result.conn, nil
-}
-
-func raceTransports(ctx context.Context, plan dialPlan, open func(context.Context, transportChoice) (net.Conn, error)) (dialResult, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	results := make(chan dialResult)
-	start := func(transport transportChoice) {
-		go func() {
-			started := time.Now()
-			conn, err := open(ctx, transport)
-			result := dialResult{transport: transport, conn: conn, elapsed: time.Since(started), err: err}
-			select {
-			case results <- result:
-			case <-ctx.Done():
-				if conn != nil {
-					conn.Close()
-				}
-			}
-		}()
-	}
-
-	start(plan.preferred)
-	var timer *time.Timer
-	var backupTimer <-chan time.Time
-	pending := 1
-	if plan.delay == 0 {
-		start(plan.backup)
-		pending++
-	} else {
-		timer = time.NewTimer(plan.delay)
-		defer timer.Stop()
-		backupTimer = timer.C
-	}
-	var dialErr error
-	for pending > 0 {
-		select {
-		case <-ctx.Done():
-			return dialResult{}, ctx.Err()
-		case <-backupTimer:
-			slog.DebugContext(ctx, "outbound/mio: trying alternate transport", "preferred", plan.preferred, "backup", plan.backup, "elapsed", plan.delay)
-			start(plan.backup)
-			pending++
-			backupTimer = nil
-		case result := <-results:
-			pending--
-			if ctx.Err() != nil {
-				if result.conn != nil {
-					result.conn.Close()
-				}
-				return dialResult{}, ctx.Err()
-			}
-			if result.err == nil {
-				return result, nil
-			}
-			if result.transport == plan.preferred && errors.Is(result.err, protocol.ErrConnectFailed) {
-				return dialResult{}, result.err
-			}
-			dialErr = errors.Join(dialErr, result.err)
-			if backupTimer != nil {
-				slog.InfoContext(ctx, "outbound/mio: preferred transport failed, trying alternate", "transport", plan.preferred, "err", result.err)
-				timer.Stop()
-				start(plan.backup)
-				pending++
-				backupTimer = nil
-			}
-		}
-	}
-	return dialResult{}, dialErr
-}
-
-func (d *Dialer) dialStream(ctx context.Context, transport transportChoice, request protocol.StreamRequest) (net.Conn, error) {
-	if transport == transportTCP {
 		return d.tcp.dial(ctx, request, d.early.Load())
-	}
-	var streamErr error
-	for range 2 {
+	case config.TransportUDP:
 		session, err := d.quicSession(ctx)
 		if err != nil {
 			return nil, err
@@ -171,13 +76,29 @@ func (d *Dialer) dialStream(ctx context.Context, transport transportChoice, requ
 		if d.early.Load() {
 			session.early.probe(session.conn.Context(), session.dialStream)
 		}
-		conn, err := session.dialStream(ctx, request)
-		if err == nil || errors.Is(err, protocol.ErrConnectFailed) || ctx.Err() != nil || session.conn.Context().Err() == nil {
-			return conn, err
-		}
-		streamErr = err
+		return session.dialStream(ctx, request)
 	}
-	return nil, streamErr
+
+	d.mu.Lock()
+	session := d.quic
+	d.mu.Unlock()
+	if session != nil {
+		return d.openQUIC(ctx, session, request)
+	}
+	return d.startOnTCP(ctx, request)
+}
+
+func (d *Dialer) startQUICLocked() *quicDialAttempt {
+	if d.quic != nil && d.quic.conn.Context().Err() == nil {
+		done := make(chan struct{})
+		close(done)
+		return &quicDialAttempt{done: done, session: d.quic}
+	}
+	if d.quicDial == nil {
+		d.quicDial = &quicDialAttempt{done: make(chan struct{})}
+		go d.connectQUIC(d.quicDial)
+	}
+	return d.quicDial
 }
 
 func (d *Dialer) quicSession(ctx context.Context) (*quicSession, error) {
@@ -185,21 +106,12 @@ func (d *Dialer) quicSession(ctx context.Context) (*quicSession, error) {
 		return nil, err
 	}
 	d.mu.Lock()
-	if d.quic != nil && d.quic.conn.Context().Err() == nil {
-		session := d.quic
+	if err := d.ctx.Err(); err != nil {
 		d.mu.Unlock()
-		return session, nil
+		return nil, err
 	}
-	attempt := d.quicDial
-	if attempt == nil && d.ctx.Err() == nil {
-		attempt = &quicDialAttempt{done: make(chan struct{})}
-		d.quicDial = attempt
-		go d.connectQUIC(attempt)
-	}
+	attempt := d.startQUICLocked()
 	d.mu.Unlock()
-	if attempt == nil {
-		return nil, d.ctx.Err()
-	}
 	select {
 	case <-attempt.done:
 		return attempt.session, attempt.err
@@ -215,8 +127,17 @@ func (d *Dialer) connectQUIC(attempt *quicDialAttempt) {
 	if err == nil && d.ctx.Err() == nil {
 		d.quic = session
 		attempt.session = session
+		d.retryDelay = 0
+		d.slowOpens = 0
+		if d.transport == config.TransportAuto {
+			context.AfterFunc(session.conn.Context(), func() { d.quicFailed(session, false) })
+			slog.Info("outbound/mio: transport selected", "transport", "QUIC")
+		}
 	} else if err == nil {
 		err = d.ctx.Err()
+	}
+	if err != nil {
+		d.scheduleRetryLocked()
 	}
 	attempt.err = err
 	close(attempt.done)
@@ -230,8 +151,14 @@ func (d *Dialer) connectQUIC(attempt *quicDialAttempt) {
 func (d *Dialer) Close() {
 	d.cancel()
 	d.mu.Lock()
-	quic := d.quic
+	if d.retryTimer != nil {
+		d.retryTimer.Stop()
+	}
+	quic, standby := d.quic, d.standby
 	d.mu.Unlock()
+	if standby != nil {
+		standby.Close()
+	}
 	if quic != nil {
 		quic.Close()
 	}

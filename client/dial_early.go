@@ -133,40 +133,46 @@ func (c *earlyConn) WriteTo(w io.Writer) (int64, error) {
 func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error) {
 	d.early.Store(true)
 	d.mu.Lock()
-	preferred, session, generation := d.policy.preferred, d.quic, d.policy.generation
-	if d.transport == config.TransportUDP {
-		preferred = transportQUIC
-	}
-	selected := d.transport != config.TransportAuto || d.policy.latency > 0
-	probeDue := !d.policy.nextProbe.IsZero() && !time.Now().Before(d.policy.nextProbe)
+	session := d.quic
+	useTCP := d.transport == config.TransportTCP || (d.transport == config.TransportAuto && session == nil)
 	d.mu.Unlock()
-	if d.ctx.Err() != nil || ctx.Err() != nil || !selected || probeDue {
+	if d.ctx.Err() != nil || ctx.Err() != nil {
 		return d.Dial(ctx, target)
 	}
 
 	openCtx, cancel := context.WithTimeout(ctx, replyTimeout)
 	defer cancel()
 	var conn net.Conn
-	var err error
-	if preferred == transportTCP {
+	if useTCP {
 		if session := d.tcp.earlySession(); session != nil {
-			conn, err = session.DialEarly(openCtx, target)
+			conn, _ = session.DialEarly(openCtx, target)
 		}
 	} else if session != nil && session.early.confirmed.Load() && session.conn.Context().Err() == nil {
-		conn, err = session.openStream(openCtx, protocol.StreamRequest{Target: target}, true)
+		stream, openErr := session.conn.OpenStream()
+		if openErr == nil {
+			d.mu.Lock()
+			if session == d.quic {
+				d.slowOpens = 0
+			}
+			d.mu.Unlock()
+			var err error
+			conn, err = session.requestOnStream(openCtx, stream, protocol.StreamRequest{Target: target}, true)
+			if err != nil {
+				if ctx.Err() == nil {
+					d.quicFailed(session, false)
+				}
+				return nil, err
+			}
+		}
 	}
-	if conn == nil || err != nil {
+	if conn == nil {
 		return d.Dial(ctx, target)
 	}
 	early := &earlyConn{
 		Conn: conn, replyDeadline: time.Now().Add(replyTimeout),
-		onFailure: func() {
-			d.mu.Lock()
-			if d.transport == config.TransportAuto && generation == d.policy.generation && preferred == d.policy.preferred {
-				d.policy.nextProbe = time.Now()
-			}
-			d.mu.Unlock()
-		},
+	}
+	if d.transport == config.TransportAuto && !useTCP {
+		early.onFailure = func() { d.quicFailed(session, false) }
 	}
 	conn.SetReadDeadline(early.replyDeadline)
 	return early, nil

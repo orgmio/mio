@@ -1,4 +1,4 @@
-// Package cubo implements Cubo v0.1.2 rate-and-delay congestion control for QUIC.
+// Package cubo implements Cubo v0.1.3 rate-and-delay congestion control for QUIC.
 package cubo
 
 const (
@@ -154,12 +154,12 @@ type coreState struct {
 	contesting, sawFlatLoss              bool
 	prevSRTTUs, extraAcked               uint32
 
-	targetRate, safeRate          uint32 // units of 64 bytes per second
-	probeDelivered, probeDeadline uint32
-	probeStep                     int
-	probeActive, probeCooldown    bool
-	preLossRate                   uint32
-	episodeCut                    bool
+	targetRate, safeRate                  uint32 // units of 64 bytes per second
+	probeDelivered, probeDeadline         uint32
+	probeStep                             int
+	probeActive, probeCooldown, holdProbe bool
+	preLossRate                           uint32
+	episodeCut                            bool
 
 	savedCwnd, refreshMinRTT, refreshDeadline uint32
 	refreshDrained, refreshArmed              bool
@@ -283,12 +283,12 @@ func (c *coreState) finishRound(in *ackIn) {
 func (c *coreState) cancelProbe() {
 	if c.probeActive {
 		c.targetRate = c.safeRate
-		c.probeActive = false
+		c.probeActive, c.holdProbe = false, false
 	}
 }
 
-func (c *coreState) advanceProbe(in *ackIn, sample uint32) {
-	if in.caState >= caCWR || c.stalledRounds > 0 || in.rsLosses > 0 {
+func (c *coreState) advanceProbe(in *ackIn, sample uint32, newRound bool) {
+	if in.caState >= caCWR || c.stalledRounds > 0 {
 		c.cancelProbe()
 		return
 	}
@@ -296,22 +296,38 @@ func (c *coreState) advanceProbe(in *ackIn, sample uint32) {
 	rttMs := max(in.srttUs/1000, 1)
 	flat := c.isQueueLow(in.srttUs) && (in.rsRTTUs <= 0 || c.isQueueLow(uint32(in.rsRTTUs)))
 	expired := int32(now-c.probeDeadline) >= 0
+	stableHold := in.caState == caOpen && c.cleanRounds >= 3 && c.roundLosses == 0 &&
+		in.rsLosses == 0 && c.preLossRate <= c.targetRate && in.srttUs <= c.prevSRTTUs &&
+		in.rsRTTUs > 0 && uint32(in.rsRTTUs) <= in.srttUs
 	if c.probeActive {
-		if int32(now-c.probeDeadline) <= 0 && flat && !in.isAppLimited && in.rsRTTUs > 0 &&
+		feedbackOK := flat && in.rsLosses == 0
+		if c.holdProbe {
+			feedbackOK = stableHold
+		}
+		if int32(now-c.probeDeadline) <= 0 && feedbackOK && !in.isAppLimited && in.rsRTTUs > 0 &&
 			int32(in.priorDelivered-c.probeDelivered) >= 0 &&
 			uint64(sample) > uint64(c.safeRate)+uint64(c.safeRate>>8) {
 			c.targetRate = min(sample, c.targetRate)
-			c.probeActive = false
-			c.probeStep = min(c.probeStep+1, 5)
-		} else if expired || !flat || in.isAppLimited {
+			if c.holdProbe {
+				c.probeDeadline = now + 2*rttMs
+				c.probeCooldown = true
+			} else {
+				c.probeStep = min(c.probeStep+1, 5)
+			}
+			c.probeActive, c.holdProbe = false, false
+		} else if expired || !feedbackOK || in.isAppLimited {
+			cooldown := rttMs
+			if c.holdProbe {
+				cooldown *= 8
+			}
 			c.cancelProbe()
 			c.probeStep = max(c.probeStep-1, 0)
-			c.probeDeadline = now + rttMs
+			c.probeDeadline = now + cooldown
 			c.probeCooldown = true
 		}
 		return
 	}
-	if in.isAppLimited || in.ackedPackets == 0 || in.rsRTTUs <= 0 {
+	if in.rsLosses > 0 || in.isAppLimited || in.ackedPackets == 0 || in.rsRTTUs <= 0 {
 		return
 	}
 	if !flat && c.probeRounds >= 3 && c.prevSRTTUs > 0 &&
@@ -320,11 +336,14 @@ func (c *coreState) advanceProbe(in *ackIn, sample uint32) {
 		uint32(in.rsRTTUs) > in.srttUs {
 		c.contesting = true
 	}
-	if !c.contesting && uint64(in.srttUs)*100 > uint64(c.minRTTUs)*holdDelayPercent && c.minRTTUs > 0 {
+	hold := !c.contesting && uint64(in.srttUs)*100 > uint64(c.minRTTUs)*holdDelayPercent && c.minRTTUs > 0
+	if hold {
 		if measured := c.bw.get(); measured > 0 {
 			c.targetRate = min(c.targetRate, measured)
 		}
-		return
+		if !stableHold || !newRound {
+			return
+		}
 	}
 	if c.probeCooldown && !expired {
 		return
@@ -343,18 +362,22 @@ func (c *coreState) advanceProbe(in *ackIn, sample uint32) {
 		c.targetRate += uint32(increase)
 		return
 	}
-	if !flat || c.contesting || c.sawFlatLoss {
+	if !hold && (!flat || c.contesting || c.sawFlatLoss) {
 		c.advanceContinuousProbe(in, flat)
 		return
 	}
 	steps := [...]uint32{6, 12, 24, 48, 56, 64}
-	increase := max(uint64(c.targetRate)*uint64(steps[c.probeStep])>>gainShift, 1)
+	gain := steps[c.probeStep]
+	if hold {
+		gain = 8
+	}
+	increase := max(uint64(c.targetRate)*uint64(gain)>>gainShift, 1)
 	candidate := uint32(min(uint64(c.targetRate)+increase, uint64(u32Max)))
 	if candidate > c.targetRate {
 		c.safeRate, c.targetRate = c.targetRate, candidate
 		c.probeDelivered = in.delivered
 		c.probeDeadline = now + 2*rttMs
-		c.probeActive = true
+		c.probeActive, c.holdProbe = true, hold
 	}
 }
 
@@ -527,9 +550,17 @@ func (c *coreState) updatePacingRate(in *ackIn, cwnd uint32) uint64 {
 			return cwndToRateBps(cwnd, in.mss, rtt, steadyGain, 0)
 		}
 		gain := steadyGain
-		if !c.contesting && in.caState < caCWR && uint64(rtt) > uint64(c.minRTTUs)*2 &&
-			uint64(rtt) > uint64(c.minRTTUs)+20000 && c.minRTTUs != 0 {
+		bdp := uint64(c.bdpPkts(in.mss))
+		if c.stalledRounds > 0 && !c.isQueueLow(rtt) && c.roundPeak > 0 {
+			rate = c.roundPeak
+		} else if !c.contesting && in.caState == caOpen && c.minRTTUs != 0 &&
+			uint64(rtt) > uint64(c.minRTTUs)*2 && uint64(rtt) > uint64(c.minRTTUs)+20000 &&
+			(c.roundPeak == 0 || uint64(c.roundPeak) >= uint64(measured)*236>>8) {
 			gain = 244
+		} else if !c.contesting && in.caState < caCWR && !c.isQueueLow(rtt) &&
+			(c.probeRounds < 3 || rtt > c.prevSRTTUs || in.rsRTTUs > 0 && uint32(in.rsRTTUs) > rtt) &&
+			uint64(in.packetsInFlight) > bdp+bdp/4+4 && uint64(c.roundPeak) >= uint64(measured)*243>>8 {
+			gain = 218
 		}
 		return bwToRateBps(rate, gain, 0)
 	}
@@ -574,8 +605,7 @@ func (c *coreState) onAck(in *ackIn, out *ackOut) {
 		}
 	}
 	if c.mode == modeProbe {
-		c.advanceProbe(in, sample)
-		c.prevSRTTUs = in.srttUs
+		c.advanceProbe(in, sample, newRound)
 	}
 	cwnd := uint64(in.cwnd)
 	acked := uint64(in.ackedPackets)
@@ -620,4 +650,7 @@ func (c *coreState) onAck(in *ackIn, out *ackOut) {
 	}
 	out.cwnd = uint32(min(max(cwnd, minCwndPackets), uint64(max(in.cwndClamp, minCwndPackets))))
 	out.pacingRate = c.updatePacingRate(in, out.cwnd)
+	if c.mode == modeProbe {
+		c.prevSRTTUs = in.srttUs
+	}
 }

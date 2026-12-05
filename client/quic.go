@@ -35,31 +35,18 @@ type quicSession struct {
 	early     earlySupport
 }
 
-// emptyConnID 让客户端使用零长度源连接 ID，与 Chrome 一致。
-type emptyConnID struct{}
-
-func (emptyConnID) GenerateConnectionID() (quic.ConnectionID, error) {
-	return quic.ConnectionIDFromBytes(nil), nil
-}
-
-func (emptyConnID) ConnectionIDLen() int { return 0 }
-
-// quicClientConfig 的窗口、流数量、空闲超时和初始包大小取接近 Chrome 的值。
-func quicClientConfig(ipv4 bool) *quic.Config {
-	size := uint16(1232)
-	if ipv4 {
-		size = 1252
-	}
+// 保留标准 TLS exporter 供 MIO 认证；传输参数使用 Brave 首连样本中的数值。
+func quicClientConfig() *quic.Config {
 	return &quic.Config{
+		InitialPacketSize:              1250,
 		MaxIdleTimeout:                 30 * time.Second,
-		KeepAlivePeriod:                15 * time.Second,
-		InitialStreamReceiveWindow:     8 << 20,
-		MaxStreamReceiveWindow:         32 << 20,
-		InitialConnectionReceiveWindow: 16 << 20,
-		MaxConnectionReceiveWindow:     64 << 20,
+		InitialStreamReceiveWindow:     6 << 20,
+		InitialConnectionReceiveWindow: 15 << 20,
 		MaxIncomingStreams:             100,
 		MaxIncomingUniStreams:          103,
-		InitialPacketSize:              size,
+		KeepAlivePeriod:                15 * time.Second,
+		MaxStreamReceiveWindow:         32 << 20,
+		MaxConnectionReceiveWindow:     64 << 20,
 	}
 }
 
@@ -134,7 +121,7 @@ func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr) (*q
 		return nil, err
 	}
 
-	transport := &quic.Transport{Conn: udp, ConnectionIDGenerator: emptyConnID{}}
+	transport := &quic.Transport{Conn: udp, ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{}}
 	tlsConf := &tls.Config{
 		ServerName: peer.Dest,
 		NextProtos: []string{"h3"},
@@ -143,7 +130,7 @@ func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr) (*q
 		InsecureSkipVerify: true,
 		Rand:               quicauth.NewRand(marker),
 	}
-	conn, err := transport.Dial(ctx, addr, tlsConf, quicClientConfig(addr.IP.To4() != nil))
+	conn, err := transport.Dial(ctx, addr, tlsConf, quicClientConfig())
 	if err != nil {
 		transport.Close()
 		udp.Close()
@@ -204,20 +191,14 @@ func (s *quicSession) authenticate(parent context.Context, server *ecdh.PublicKe
 }
 
 func (s *quicSession) dialStream(ctx context.Context, request protocol.StreamRequest) (net.Conn, error) {
-	return s.openStream(ctx, request, false)
-}
-
-func (s *quicSession) openStream(ctx context.Context, request protocol.StreamRequest, early bool) (net.Conn, error) {
-	var stream *quic.Stream
-	var err error
-	if early {
-		stream, err = s.conn.OpenStream()
-	} else {
-		stream, err = s.conn.OpenStreamSync(ctx)
-	}
+	stream, err := s.conn.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return s.requestOnStream(ctx, stream, request, false)
+}
+
+func (s *quicSession) requestOnStream(ctx context.Context, stream *quic.Stream, request protocol.StreamRequest, early bool) (net.Conn, error) {
 	conn := protocol.NewStreamConn(stream, func() { stream.CancelRead(0) }, s.conn.LocalAddr(), s.conn.RemoteAddr())
 	stop := context.AfterFunc(ctx, func() {
 		stream.CancelRead(0)
@@ -229,7 +210,7 @@ func (s *quicSession) openStream(ctx context.Context, request protocol.StreamReq
 		deadline = limit
 	}
 	conn.SetDeadline(deadline)
-	err = request.Write(conn)
+	err := request.Write(conn)
 	if err == nil && !early {
 		err = protocol.ReadReply(conn)
 	}

@@ -1,3 +1,7 @@
+// Package protocol 实现 MIO 的握手认证、TCP 会话多路复用和代理请求编码。
+//
+// [Peer] 描述服务端地址和公钥。[DialSession] 建立经过认证的 TCP 会话，
+// [Session.Dial] 在该会话上打开通往目标地址的流。
 package protocol
 
 import (

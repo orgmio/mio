@@ -1,3 +1,6 @@
+// Package server 提供接受 MIO 客户端连接并转发目标流量的代理服务端。
+//
+// 使用 [New] 从入站配置创建服务端，再调用 [Server.Run] 监听并处理连接。
 package server
 
 import (
