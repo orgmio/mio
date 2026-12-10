@@ -41,16 +41,8 @@ jobs:
             os: "macos-latest"
           - tag: "GOOS=darwin GOARCH=arm64"
             dickname: "darwin-arm64"
-          - tag: "GOOS=windows GOAMD64=v4"
+          - tag: "CGO_ENABLED=1 GOOS=windows GOAMD64=v4 CC=x86_64-w64-mingw32-gcc"
             dickname: "windows-amd64v4.exe"
-          - tag: "GOOS=windows GOAMD64=v3"
-            dickname: "windows-amd64v3.exe"
-          - tag: "GOOS=windows GOAMD64=v2"
-            dickname: "windows-amd64v2.exe"
-          - tag: "GOOS=windows GOAMD64=v1"
-            dickname: "windows-amd64v1.exe"
-          - tag: "GOOS=windows"
-            dickname: "windows-amd64.exe"
 
     steps:
       - name: Checkout
@@ -67,6 +59,12 @@ jobs:
         with:
           go-version: "stable"
           cache: false
+
+      - name: Set up windows cgo
+        if: matrix.dickname == 'windows-amd64v4.exe'
+        run: |
+          sudo apt-get update
+          sudo apt-get install gcc-mingw-w64-x86-64
 
       - name: Set up musl
         if: matrix.dickname == 'linux-amd64-musl'
