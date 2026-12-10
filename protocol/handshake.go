@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	readyTimeout = 3 * time.Second
+	readyTimeout = 10 * time.Second
 	// shareTimeout 是服务端在认证通过后等待份额记录的时间，正常情况下它与认证记录一起到达。
-	shareTimeout = 5 * time.Second
+	shareTimeout = 10 * time.Second
 )
 
 // Handshake 是客户端握手：经服务端中转与真站完成 TLS 握手，用 ClientHello 里 X25519 key_share 的私钥

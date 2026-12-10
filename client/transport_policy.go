@@ -12,10 +12,6 @@ import (
 	"github.com/orgmio/mio/protocol"
 )
 
-const fallbackDelay = 300 * time.Millisecond
-
-var errSlowQUICOpen = errors.New("QUIC stream admission timed out")
-
 func nextRetryDelay(previous time.Duration) time.Duration {
 	if previous == 0 {
 		return 5 * time.Second
@@ -28,77 +24,44 @@ func (d *Dialer) openQUIC(ctx context.Context, session *quicSession, request pro
 		session.early.probe(session.conn.Context(), session.dialStream)
 	}
 
-	// Only bound stream admission. A slow target reply is not a congested QUIC stream queue.
-	openCtx, cancel := context.WithTimeoutCause(ctx, fallbackDelay, errSlowQUICOpen)
-	stream, err := session.conn.OpenStreamSync(openCtx)
-	cause := context.Cause(openCtx)
-	cancel()
+	stream, err := session.conn.OpenStreamSync(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		d.quicFailed(session, errors.Is(cause, errSlowQUICOpen))
+		d.quicFailed(session)
 		return d.tcp.dial(ctx, request, d.early.Load())
 	}
-	d.mu.Lock()
-	if session == d.quic {
-		d.slowOpens = 0
-	}
-	d.mu.Unlock()
 	conn, err := session.requestOnStream(ctx, stream, request, false)
-	if err != nil && ctx.Err() == nil && !errors.Is(err, protocol.ErrConnectFailed) {
-		d.quicFailed(session, false)
+	if err != nil && session.conn.Context().Err() != nil {
+		d.quicFailed(session)
 	}
 	return conn, err
 }
 
-// Only race authentication to the proxy. The winning session opens the target.
+// startOnTCP establishes a TCP session first, triggers background QUIC upgrade
+// probing once TCP is ready, and only falls back to waiting on QUIC if TCP fails.
 func (d *Dialer) startOnTCP(ctx context.Context, request protocol.StreamRequest) (net.Conn, error) {
-	waitCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	tcpReady := make(chan error, 1)
-	go func() { _, err := d.tcp.session(waitCtx); tcpReady <- err }()
-	timer := time.NewTimer(fallbackDelay)
-	defer timer.Stop()
-	var attempt *quicDialAttempt
-	var ready <-chan struct{}
-	var tcpErr, quicErr error
-	for {
+	if _, err := d.tcp.session(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		attempt := d.startProbe()
+		if attempt == nil {
+			return nil, err
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case err := <-tcpReady:
-			if err == nil {
-				d.startProbe()
-				return d.tcp.dial(ctx, request, d.early.Load())
+		case <-attempt.done:
+			if attempt.err != nil {
+				return nil, errors.Join(err, attempt.err)
 			}
-			tcpErr = err
-			if attempt == nil {
-				attempt = d.startProbe()
-			}
-			if attempt == nil || quicErr != nil {
-				return nil, errors.Join(tcpErr, quicErr)
-			}
-			ready = attempt.done
-		case <-timer.C:
-			if attempt != nil {
-				continue
-			}
-			attempt = d.startProbe()
-			if attempt != nil {
-				ready = attempt.done
-			}
-		case <-ready:
-			if attempt.err == nil {
-				return d.openQUIC(ctx, attempt.session, request)
-			}
-			quicErr = attempt.err
-			ready = nil
-			if tcpErr != nil {
-				return nil, errors.Join(tcpErr, quicErr)
-			}
+			return d.openQUIC(ctx, attempt.session, request)
 		}
 	}
+	d.startProbe()
+	return d.tcp.dial(ctx, request, d.early.Load())
 }
 
 func (d *Dialer) startProbe() *quicDialAttempt {
@@ -121,35 +84,21 @@ func (d *Dialer) scheduleRetryLocked() {
 		defer d.mu.Unlock()
 		d.retryTimer = nil
 		if d.ctx.Err() == nil {
-			if d.standby != nil && d.standby.conn.Context().Err() == nil {
-				d.quic, d.standby = d.standby, nil
-				slog.Info("outbound/mio: transport selected", "transport", "QUIC")
-				return
-			}
-			d.standby = nil
 			d.startQUICLocked()
 		}
 	})
 	slog.Info("outbound/mio: QUIC retry scheduled", "delay", delay)
 }
 
-func (d *Dialer) quicFailed(session *quicSession, slow bool) {
+func (d *Dialer) quicFailed(session *quicSession) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.transport != config.TransportAuto || d.ctx.Err() != nil || d.quic != session {
+		d.mu.Unlock()
 		return
 	}
-	if slow {
-		d.slowOpens++
-		if d.slowOpens < 3 {
-			return
-		}
-	}
 	d.quic = nil
-	d.slowOpens = 0
-	if session.conn.Context().Err() == nil {
-		d.standby = session
-	}
 	d.scheduleRetryLocked()
 	slog.Info("outbound/mio: transport selected", "transport", "TCP")
+	d.mu.Unlock()
+	session.Close()
 }

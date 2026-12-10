@@ -6,17 +6,16 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"os"
 	"strconv"
 	"time"
 )
 
 const (
-	dialTimeout = 5 * time.Second
+	dialTimeout = 10 * time.Second
 	// handshakeTimeout 是建立 TCP 连接加上 TLS 握手的总时限。调用方的 ctx 可能永远不会结束，
 	// 没有它的话，对端接受 TCP 却不回 TLS 时握手会一直卡住。
-	handshakeTimeout = 10 * time.Second
-	replyTimeout     = 10 * time.Second
+	handshakeTimeout = 15 * time.Second
+	replyTimeout     = 15 * time.Second
 )
 
 // DialSession 连接 peer 并完成握手与认证，返回的会话上可以用 Dial 打开多条到不同目标的连接。
@@ -89,7 +88,6 @@ func (s *Session) dialRequest(ctx context.Context, request StreamRequest, early 
 	defer stop()
 
 	conn.(*stream).SetNextPadding(16, 512)
-	started := time.Now()
 	if err := request.Write(conn); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("peer %s: send request: %w", address, err)
@@ -101,16 +99,15 @@ func (s *Session) dialRequest(ctx context.Context, request StreamRequest, early 
 		}
 		return conn, nil
 	}
-	conn.SetReadDeadline(time.Now().Add(replyTimeout))
+	deadline := time.Now().Add(replyTimeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	conn.SetReadDeadline(deadline)
 	if err := ReadReply(conn); err != nil {
 		conn.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
-		}
-		// 服务端总会在 replyTimeout 之内应答。等到超时，而且这段时间整条连接上什么都没收到，
-		// 说明连接已经悄悄断了（换了网络、休眠后唤醒），关掉它，免得后面的请求继续往上面发。
-		if !request.ProbeEarlyTCP && errors.Is(err, os.ErrDeadlineExceeded) && s.lastRecv.Load() < started.UnixNano() {
-			s.closeWithError(errors.New("no response from peer"))
 		}
 		return nil, fmt.Errorf("peer %s: %w", address, err)
 	}

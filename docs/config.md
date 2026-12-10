@@ -56,7 +56,7 @@ socks_listen_port = 10808
 socks5_udp = false
 server = "1.1.1.1"
 server_port = 443
-transport = "tcp"
+transport = "auto"
 dest = "one.one.one.one"
 public_key = "mio keygen 输出的 PublicKey"
 ```
@@ -69,19 +69,19 @@ public_key = "mio keygen 输出的 PublicKey"
 
 `socks_listen_port`：本地socks5监听的端口。
 
-`socks5_udp`：选填，默认 `false`。
+`socks5_udp`：选填，默认 `false`。控制本地 SOCKS5 入站是否接受应用的 `UDP ASSOCIATE` 请求（即**内层被代理流量**是否允许 UDP）。
 
-有关这个值以及他为什么默认为false，参见[QUIC相关](about-quic.md)。
+> 注意不要将 `socks5_udp` 与下面的 `transport` 混淆：`socks5_udp` 管的是本地应用能不能往代理里塞 UDP 包；`transport` 管的是 mio 客户端与服务端之间的**外层隧道**走 TCP 还是 QUIC（UDP）。即使 `socks5_udp = false`，外层隧道在 `transport = "auto"` 下依然会自动升级使用 QUIC。有关它为什么默认为 `false`，参见 [QUIC 相关](about-quic.md)。
 
 `server`：远端服务器地址。
 
 `server_port`：远端服务器端口。
 
-`transport`：选填。控制传输协议。
+`transport`：选填。控制 mio 客户端到服务端之间的**外层隧道传输协议**（与被代理的应用流量是 TCP 还是 UDP 无关）。
 
-默认为 `auto` ，即客户端自动在 TCP 和 QUIC 之间选路。
+默认为 `"auto"`：客户端先通过 TCP 握手承载首包，同时在后台探测并认证 QUIC（UDP）会话；成功后新进来的代理请求（无论内层是 TCP 还是 UDP）自动升级走 QUIC，遇到 UDP 限速或断流时自动回退到 TCP。
 
-`tcp` 只走 TCP，`udp` 只走 UDP 上的 QUIC。
+`"tcp"` 强制外层只走 TCP，`"udp"` 强制外层只走 UDP 上的 QUIC。
 
 `dest`：伪装目标地址，可以是域名或IP地址。
 
@@ -95,7 +95,7 @@ public_key = "mio keygen 输出的 PublicKey"
 [inbounds]
 listen = "0.0.0.0"
 listen_port = 443
-transport = "tcp"
+transport = "auto"
 dest = "one.one.one.one"
 dest_port = 443
 private_key = "mio keygen 输出的 PrivateKey"

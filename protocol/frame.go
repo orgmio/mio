@@ -252,7 +252,6 @@ func (s *Session) readFrame(skipForeign bool) (typ byte, id uint32, payload []by
 		if s.recvSeq >= recordRetireThreshold && !s.retiring.Load() {
 			s.retiring.Store(true)
 		}
-		s.lastRecv.Store(time.Now().UnixNano())
 		if len(plain) < FrameHeaderSize {
 			return 0, 0, nil, errors.New("short frame")
 		}

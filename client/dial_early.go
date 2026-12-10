@@ -85,7 +85,7 @@ func (c *earlyConn) readReply() error {
 	c.deadlineMu.Unlock()
 	localClosed := c.closed.Load()
 	if err != nil {
-		if !localClosed && !errors.Is(err, net.ErrClosed) && !errors.Is(err, protocol.ErrConnectFailed) && c.onFailure != nil {
+		if !localClosed && c.onFailure != nil {
 			c.onFailure()
 		}
 		c.Conn.Close()
@@ -150,16 +150,11 @@ func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error)
 	} else if session != nil && session.early.confirmed.Load() && session.conn.Context().Err() == nil {
 		stream, openErr := session.conn.OpenStream()
 		if openErr == nil {
-			d.mu.Lock()
-			if session == d.quic {
-				d.slowOpens = 0
-			}
-			d.mu.Unlock()
 			var err error
 			conn, err = session.requestOnStream(openCtx, stream, protocol.StreamRequest{Target: target}, true)
 			if err != nil {
-				if ctx.Err() == nil {
-					d.quicFailed(session, false)
+				if session.conn.Context().Err() != nil {
+					d.quicFailed(session)
 				}
 				return nil, err
 			}
@@ -172,7 +167,11 @@ func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error)
 		Conn: conn, replyDeadline: time.Now().Add(replyTimeout),
 	}
 	if d.transport == config.TransportAuto && !useTCP {
-		early.onFailure = func() { d.quicFailed(session, false) }
+		early.onFailure = func() {
+			if session.conn.Context().Err() != nil {
+				d.quicFailed(session)
+			}
+		}
 	}
 	conn.SetReadDeadline(early.replyDeadline)
 	return early, nil

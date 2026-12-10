@@ -38,8 +38,6 @@ type Dialer struct {
 	mu         sync.Mutex
 	retryDelay time.Duration
 	retryTimer *time.Timer
-	slowOpens  int
-	standby    *quicSession
 	quic       *quicSession
 	quicDial   *quicDialAttempt
 }
@@ -50,7 +48,9 @@ func NewDialer(peer protocol.Peer) *Dialer {
 
 func newDialer(peer protocol.Peer, transport config.Transport) *Dialer {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Dialer{peer: peer, tcp: newTCPPool(ctx, peer), transport: transport, ctx: ctx, cancel: cancel}
+	d := &Dialer{peer: peer, transport: transport, ctx: ctx, cancel: cancel}
+	d.tcp = newTCPPool(ctx, peer, &d.early)
+	return d
 }
 
 func (d *Dialer) Dial(ctx context.Context, target string) (net.Conn, error) {
@@ -125,12 +125,14 @@ func (d *Dialer) connectQUIC(attempt *quicDialAttempt) {
 	d.mu.Lock()
 	d.quicDial = nil
 	if err == nil && d.ctx.Err() == nil {
+		if d.early.Load() {
+			session.early.probe(session.conn.Context(), session.dialStream)
+		}
 		d.quic = session
 		attempt.session = session
 		d.retryDelay = 0
-		d.slowOpens = 0
 		if d.transport == config.TransportAuto {
-			context.AfterFunc(session.conn.Context(), func() { d.quicFailed(session, false) })
+			context.AfterFunc(session.conn.Context(), func() { d.quicFailed(session) })
 			slog.Info("outbound/mio: transport selected", "transport", "QUIC")
 		}
 	} else if err == nil {
@@ -154,11 +156,8 @@ func (d *Dialer) Close() {
 	if d.retryTimer != nil {
 		d.retryTimer.Stop()
 	}
-	quic, standby := d.quic, d.standby
+	quic := d.quic
 	d.mu.Unlock()
-	if standby != nil {
-		standby.Close()
-	}
 	if quic != nil {
 		quic.Close()
 	}

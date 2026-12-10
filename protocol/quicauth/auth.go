@@ -16,7 +16,7 @@ const (
 	// ExporterLabel 是双方从 QUIC 的 TLS 会话导出 32 字节密钥材料时用的标签。
 	ExporterLabel = "mio quic auth"
 	// Timeout 是握手后完成认证的时限。
-	Timeout = 5 * time.Second
+	Timeout = 10 * time.Second
 
 	// ClientMessageSize 是客户端在首条流 上发出的认证消息长度：临时公钥(32) ‖ 客户端证明(32)。
 	ClientMessageSize = 64

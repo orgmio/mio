@@ -51,9 +51,7 @@ type Session struct {
 	recvNonce  [gcmNonceSize]byte
 	readHeader [tlsrecord.HeaderSize]byte
 	readBuf    []byte
-	// lastRecv 是最近一次收到对端记录的时间（UnixNano），用来判断连接是否已经悄悄断了。
-	lastRecv atomic.Int64
-	retiring atomic.Bool
+	retiring   atomic.Bool
 
 	mu          sync.Mutex
 	streams     map[uint32]*stream

@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orgmio/mio/protocol"
@@ -19,8 +20,9 @@ const (
 
 // tcpPool 让所有代理连接尽量复用同一条到服务端的 TCP 连接，就像浏览器对同一个 HTTP/2 站点只开一条连接。
 type tcpPool struct {
-	peer protocol.Peer
-	ctx  context.Context
+	peer  protocol.Peer
+	ctx   context.Context
+	early *atomic.Bool
 
 	mu       sync.Mutex
 	sessions []*tcpSession
@@ -38,20 +40,26 @@ type dialAttempt struct {
 	err  error
 }
 
-func newTCPPool(ctx context.Context, peer protocol.Peer) *tcpPool {
-	return &tcpPool{peer: peer, ctx: ctx}
+func newTCPPool(ctx context.Context, peer protocol.Peer, early *atomic.Bool) *tcpPool {
+	return &tcpPool{peer: peer, ctx: ctx, early: early}
 }
 
 // addSession 将传输探测建立的会话加入连接池，供后续请求使用。
 func (p *tcpPool) addSession(session *tcpSession) {
 	p.mu.Lock()
-	if p.ctx.Err() == nil {
+	alive := p.ctx.Err() == nil
+	if alive {
 		session.SetIdleTimeout(minSessionIdle + rand.N(maxSessionIdle-minSessionIdle))
 		p.sessions = append(p.sessions, session)
-	} else {
-		session.Close()
 	}
 	p.mu.Unlock()
+	if !alive {
+		session.Close()
+		return
+	}
+	if p.early != nil && p.early.Load() {
+		session.early.probe(p.ctx, session.DialRequest)
+	}
 }
 
 func (p *tcpPool) close() {

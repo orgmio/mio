@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	quicDialTimeout = 10 * time.Second
-	replyTimeout    = 10 * time.Second
+	quicDialTimeout = 15 * time.Second
+	replyTimeout    = 15 * time.Second
 )
 
 // quicSession 是到服务端的一条长连接，每个代理连接占用其上的一个 stream。
@@ -38,6 +38,7 @@ type quicSession struct {
 // 保留标准 TLS exporter 供 MIO 认证；传输参数使用 Brave 首连样本中的数值。
 func quicClientConfig() *quic.Config {
 	return &quic.Config{
+		HandshakeIdleTimeout:           8 * time.Second,
 		InitialPacketSize:              1250,
 		MaxIdleTimeout:                 30 * time.Second,
 		InitialStreamReceiveWindow:     6 << 20,
@@ -93,7 +94,7 @@ func dialQUIC(ctx context.Context, peer protocol.Peer) (_ *quicSession, err erro
 		if remaining <= 0 {
 			return nil, errors.Join(failures, dialCtx.Err())
 		}
-		budget := min(remaining, max(2500*time.Millisecond, remaining/time.Duration(len(addrs)-i)))
+		budget := min(remaining, max(8*time.Second, remaining/time.Duration(len(addrs)-i)))
 		attempt, stop := context.WithTimeout(dialCtx, budget)
 		session, err := dialQUICAddress(attempt, peer, ip)
 		stop()
