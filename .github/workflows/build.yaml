@@ -8,7 +8,7 @@ permissions:
 jobs:
   build:
     name: Build for ${{ matrix.dickname }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -27,14 +27,21 @@ jobs:
             dickname: "linux-amd64-musl"
           - tag: "CGO_ENABLED=0"
             dickname: "linux-amd64"
-          - tag: "GOARCH=arm64 GOARM64=v9.2 CC=gcc"
+          - tag: "GOARCH=arm64 GOARM64=v9.2 CC=aarch64-linux-gnu-gcc"
             dickname: "linux-arm64v9.2-glibc"
           - tag: "GOARCH=arm64 CC=musl-gcc"
             dickname: "linux-arm64-musl"
           - tag: "CGO_ENABLED=0 GOARCH=arm64"
             dickname: "linux-arm64"
-          - tag: "GOOS=darwin GOARCH=arm64"
-            dickname: "darwin-arm64"
+          - tag: "CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 GOARM64=v9.4,crypto"
+            dickname: "darwin-arm64v9.4-cgo"
+            os: "macos-latest"
+          - tag: "CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 GOARM64=v8.5,crypto"
+            dickname: "darwin-arm64v8.5-cgo"
+            os: "macos-latest"
+          - tag: "CGO_ENABLED=1 GOOS=darwin GOARCH=arm64"
+            dickname: "darwin-arm64-cgo"
+            os: "macos-latest"
           - tag: "GOOS=windows GOAMD64=v4"
             dickname: "windows-amd64v4.exe"
           - tag: "GOOS=windows GOAMD64=v3"

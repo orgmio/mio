@@ -37,6 +37,10 @@ o可以理解为output（输出）
 
 很符合mio作为代理协议的功能。
 
+在哥伦比亚正好也是卡利（Cali）著名的快速公交系统 MIO (Masivo Integrado de Occidente)的缩写。
+
+还可以寓意MIO像快速公交一样传递你的数据包，而你的真实意图隐藏在公交线路中无法被追踪。
+
 ## ⚖️ 条款与授权
 
 此项目基于`GNU AGPL-v3-or-later`授权，但是`cubo`由于Linux内核只认`GPL-v2-only`，所以切换成了仅GPL-v2。
