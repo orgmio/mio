@@ -131,8 +131,7 @@ func WriteReply(w io.Writer, ok bool) error {
 	if ok {
 		status = replyOK
 	}
-	_, err := w.Write([]byte{status})
-	return err
+	return writeAll(w, []byte{status})
 }
 
 var ErrConnectFailed = errors.New("server failed to connect target")

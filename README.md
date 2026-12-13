@@ -8,7 +8,7 @@
 
 ## 🚀 特性
 
-![mio测速](docs/benchmark.png)
+![mio测速](https://cdn.jsdelivr.net/gh/orgmio/mio@main/docs/benchmark.png)
 
 - **借用真实站点握手。** 在 TCP 路径上，客户端用 uTLS 生成 Chrome 风格的 ClientHello，服务端将握手转发给配置的伪装站点 `dest`。客户端直接校验该站点的 TLS 1.3 证书，部署者无需为 mio 单独申请证书。普通 TLS 访问会继续转发给站点，只有通过 mio 认证的连接才切换到代理协议。
 - **将认证绑定到本次握手。** mio 利用 ClientHello 中已有的 X25519 密钥份额，并将客户端与站点在本次握手中生成的随机数纳入认证密钥的派生。这样，从一次 TCP 连接录下的认证记录无法在另一条连接上重放。认证通过后，双方再用临时 X25519 和 ML-KEM-768 混合密钥交换派生会话密钥。

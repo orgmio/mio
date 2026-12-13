@@ -61,10 +61,10 @@ func initialClientHelloRandom(pkt []byte) ([]byte, initialStatus) {
 	dcid := pkt[i : i+dcidLen]
 	i += dcidLen
 	scidLen := int(pkt[i])
-	i += 1 + scidLen
-	if i >= len(pkt) {
+	if scidLen > 20 || i+1+scidLen >= len(pkt) {
 		return nil, initialNone
 	}
+	i += 1 + scidLen
 	tokenLen, n := readVarint(pkt[i:])
 	if n == 0 || tokenLen > uint64(len(pkt)-i-n) {
 		return nil, initialNone

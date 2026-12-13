@@ -73,8 +73,11 @@ func Handshake(ctx context.Context, raw net.Conn, peer Peer) (*Session, error) {
 	if err := raw.SetReadDeadline(time.Now().Add(readyTimeout)); err != nil {
 		return nil, err
 	}
-	reply, err := secure.waitReady()
-	if err != nil {
+	streamID, reply, err := secure.waitReady()
+	if err != nil || streamID != 0 {
+		if err == nil {
+			err = errors.New("ready frame must have stream id 0")
+		}
 		return nil, fmt.Errorf("no ready from server (wrong public key, or incompatible with local mio protocol %s): %w", Version, err)
 	}
 	secret, err := keys.finish(reply)

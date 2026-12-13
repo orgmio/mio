@@ -263,14 +263,14 @@ func (s *Session) readFrame(skipForeign bool) (typ byte, id uint32, payload []by
 	}
 }
 
-// waitReady 等待服务端的就绪帧并返回其服务端密钥份额，之前收到的真站记录会被丢弃。
-func (s *Session) waitReady() ([]byte, error) {
-	typ, _, payload, err := s.readFrame(true)
+// waitReady 等待服务端的就绪帧并返回其流编号与服务端密钥份额，之前收到的真站记录会被丢弃。
+func (s *Session) waitReady() (uint32, []byte, error) {
+	typ, id, payload, err := s.readFrame(true)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if typ != FrameReady {
-		return nil, errors.New("unexpected frame before ready")
+		return 0, nil, errors.New("unexpected frame before ready")
 	}
-	return append([]byte(nil), payload...), nil
+	return id, append([]byte(nil), payload...), nil
 }

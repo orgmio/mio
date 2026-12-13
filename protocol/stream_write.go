@@ -198,8 +198,18 @@ func (st *stream) writeDataBatch(payload []byte, baseDataFrames uint64, firstPad
 		return err
 	}
 	if st.id == 0 {
+		if sess.streamLimitHit || sess.nextID == 0 {
+			sess.retiring.Store(true)
+			sess.mu.Unlock()
+			st.mu.Unlock()
+			return ErrStreamLimit
+		}
 		st.id = sess.nextID
 		sess.nextID++
+		if sess.nextID == 0 {
+			sess.streamLimitHit = true
+			sess.retiring.Store(true)
+		}
 		sess.unopened--
 		sess.streams[st.id] = st
 	}

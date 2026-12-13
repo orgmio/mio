@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	markerNonceSize = 16
-	markerTagSize   = 16
-	markerRetention = 5 * time.Minute // 标记最多约 3 分钟有效，留出余量
+	markerNonceSize    = 16
+	markerTagSize      = 16
+	markerRetention    = 5 * time.Minute // 标记最多约 3 分钟有效，留出余量
+	maxReplayCacheSize = 65536
 )
 
 // markerKey 由服务端公钥派生：不知道公钥就造不出、也验证不了标记，而公钥是 256 位随机值，无法离线猜测。
@@ -88,6 +89,12 @@ func (c *ReplayCache) Check(random []byte) bool {
 	if _, dup := c.seen[key]; dup {
 		return false
 	}
+	if len(c.seen) >= maxReplayCacheSize {
+		c.sweepLocked(now)
+		if len(c.seen) >= maxReplayCacheSize {
+			return false
+		}
+	}
 	c.seen[key] = now.Add(markerRetention)
 	return true
 }
@@ -96,6 +103,10 @@ func (c *ReplayCache) Check(random []byte) bool {
 func (c *ReplayCache) Sweep(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sweepLocked(now)
+}
+
+func (c *ReplayCache) sweepLocked(now time.Time) {
 	for key, expire := range c.seen {
 		if now.After(expire) {
 			delete(c.seen, key)

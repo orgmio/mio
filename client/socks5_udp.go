@@ -63,6 +63,7 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 
 	reply := make([]byte, socksUDPHeaderSize+protocol.MaxDatagramSize)
 	for {
+		clear(reply[:socksUDPHeaderSize])
 		datagram, err := protocol.ReadDatagram(tunnel, reply[socksUDPHeaderSize:])
 		if err != nil {
 			cancel()

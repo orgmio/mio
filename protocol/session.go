@@ -53,15 +53,16 @@ type Session struct {
 	readBuf    []byte
 	retiring   atomic.Bool
 
-	mu          sync.Mutex
-	streams     map[uint32]*stream
-	unopened    int    // 客户端已 Open、还没发过数据（因而还没有编号）的流的数量
-	nextID      uint32 // 客户端下一条流的编号
-	lastPeerID  uint32 // 服务端见过的最大流编号
-	err         error  // 非 nil 表示会话已关闭
-	idleTimeout time.Duration
-	idleUntil   time.Time
-	idleTimer   *time.Timer // 整个会话只有这一个空闲定时器，每次变空闲时重置
+	mu             sync.Mutex
+	streams        map[uint32]*stream
+	unopened       int    // 客户端已 Open、还没发过数据（因而还没有编号）的流的数量
+	nextID         uint32 // 客户端下一条流的编号
+	streamLimitHit bool   // 客户端流编号已用尽（达到 MaxUint32）
+	lastPeerID     uint32 // 服务端见过的最大流编号
+	err            error  // 非 nil 表示会话已关闭
+	idleTimeout    time.Duration
+	idleUntil      time.Time
+	idleTimer      *time.Timer // 整个会话只有这一个空闲定时器，每次变空闲时重置
 
 	sendCredit   int
 	recvCredit   int
@@ -118,6 +119,9 @@ func (s *Session) Open() (net.Conn, error) {
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return nil, s.err
+	}
+	if s.streamLimitHit {
+		return nil, ErrStreamLimit
 	}
 	if len(s.streams)+s.unopened >= MaxSessionStreams {
 		return nil, ErrStreamLimit
@@ -249,7 +253,14 @@ func (s *Session) readLoop() {
 			return
 		}
 		switch typ {
+		case FrameReady:
+			s.closeWithError(errors.New("unexpected ready frame after handshake"))
+			return
 		case FrameData:
+			if id == 0 {
+				s.closeWithError(errors.New("invalid data frame stream id 0"))
+				return
+			}
 			if !s.takeReceiveCredit(len(payload)) {
 				s.closeWithError(errors.New("peer exceeded the session window"))
 				return
@@ -261,10 +272,18 @@ func (s *Session) readLoop() {
 				return
 			}
 		case FrameClose:
+			if id == 0 || len(payload) != 0 {
+				s.closeWithError(errors.New("invalid close frame"))
+				return
+			}
 			if st := s.lookup(id, false); st != nil {
 				st.receiveClose()
 			}
 		case FrameReset:
+			if id == 0 || len(payload) != 0 {
+				s.closeWithError(errors.New("invalid reset frame"))
+				return
+			}
 			if st := s.lookup(id, false); st != nil {
 				st.receiveReset()
 			}

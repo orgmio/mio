@@ -46,10 +46,12 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 		defer close(camouflageStopped)
 		err := tlsrecord.CopyRecords(client, bufio.NewReaderSize(dest, 32<<10), func(header, body []byte) tlsrecord.Action {
 			switch {
+			// 遇到 HelloRetryRequest 时会有两条 ServerHello，以最后一条为准；跳过 HRR 自身（random 固定为 SHA-256("HelloRetryRequest")）。
 			case header[0] == tlsrecord.TypeHandshake && len(body) >= 38 && body[0] == tlsrecord.HandshakeServerHello:
-				// 遇到 HelloRetryRequest 时会有两条 ServerHello，以最后一条为准。
-				random := bytes.Clone(body[6:38])
-				serverRandom.Store(&random)
+				if !bytes.Equal(body[6:38], tlsrecord.HelloRetryRequestRandom) {
+					random := bytes.Clone(body[6:38])
+					serverRandom.Store(&random)
+				}
 				dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
 			case header[0] == tlsrecord.TypeAppData:
 				// Application Data 只会出现在 ServerHello 之后，后面的内容不必再解析。

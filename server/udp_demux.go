@@ -134,18 +134,13 @@ func (d *demux) refreshDest(ctx context.Context) {
 // 转发给真站的缓冲写完就能复用。
 func (d *demux) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
-	cleanupDone := make(chan struct{})
-	go func() {
-		defer close(cleanupDone)
-		d.cleanup(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-cleanupDone
-		d.readers.Wait()
-	}()
-	go d.refreshDest(ctx)
+	var bg sync.WaitGroup
+	bg.Go(func() { d.cleanup(ctx) })
+	bg.Go(func() { d.refreshDest(ctx) })
 	d.readPackets(ctx)
+	cancel()
+	bg.Wait()
+	d.readers.Wait()
 }
 
 func (d *demux) dispatch(p *udpPacket, now time.Time) bool {
@@ -175,6 +170,7 @@ func (d *demux) handle(addr netip.AddrPort, p *udpPacket, now time.Time) bool {
 			relay := f.relay
 			d.mu.RUnlock()
 			if relay != nil {
+				relay.SetReadDeadline(now.Add(relayIdle))
 				relay.Write(p.data[:p.n])
 			}
 			return false
@@ -207,6 +203,7 @@ func (d *demux) handle(addr netip.AddrPort, p *udpPacket, now time.Time) bool {
 		relay := f.relay
 		d.mu.Unlock()
 		if relay != nil {
+			relay.SetReadDeadline(now.Add(relayIdle))
 			relay.Write(p.data[:p.n])
 		}
 		return false
@@ -235,8 +232,21 @@ func (d *demux) handle(addr netip.AddrPort, p *udpPacket, now time.Time) bool {
 		queued := f.pending
 		f.pending = nil
 		f.kind = flowRelay
-		f.relay = d.openRelay(addr)
-		relay := f.relay
+		d.mu.Unlock()
+
+		relay := d.openRelay(addr)
+		d.mu.Lock()
+		if d.flows == nil || d.flows[addr] != f {
+			d.mu.Unlock()
+			if relay != nil {
+				relay.Close()
+			}
+			for _, q := range queued {
+				putPacket(q)
+			}
+			return false
+		}
+		f.relay = relay
 		d.mu.Unlock()
 		slog.Debug("inbound/mio: quic flow from " + addr.String() + " relayed to dest")
 		for _, q := range queued {
@@ -270,17 +280,34 @@ func (d *demux) openRelay(client netip.AddrPort) *net.UDPConn {
 		slog.Warn("inbound/mio: open udp connection to dest", "err", err)
 		return nil
 	}
-	d.readers.Go(func() {
+	relay.SetReadDeadline(time.Now().Add(relayIdle))
+	d.readers.Add(1)
+	go func() {
+		defer d.readers.Done()
+		defer relay.Close()
 		buf := make([]byte, packetSize)
 		for {
 			n, err := relay.Read(buf)
 			if err != nil {
 				return
 			}
+			if f := d.lookupRelay(client, relay); f != nil {
+				f.last.Store(time.Now().UnixNano())
+				relay.SetReadDeadline(time.Now().Add(relayIdle))
+			}
 			d.sock.WriteToUDPAddrPort(buf[:n], client)
 		}
-	})
+	}()
 	return relay
+}
+
+func (d *demux) lookupRelay(client netip.AddrPort, relay *net.UDPConn) *flow {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if f := d.flows[client]; f != nil && f.relay == relay {
+		return f
+	}
+	return nil
 }
 
 func (d *demux) cleanup(ctx context.Context) {

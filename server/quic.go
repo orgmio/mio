@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -121,6 +122,11 @@ func (s *Server) authQUIC(ctx context.Context, conn *quic.Conn) error {
 	stream, err := conn.AcceptStream(authCtx)
 	if err != nil {
 		return err
+	}
+	if stream.StreamID() != 0 {
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		return errors.New("unexpected quic auth stream id")
 	}
 	defer stream.CancelRead(0)
 	stream.SetDeadline(time.Now().Add(quicauth.Timeout))

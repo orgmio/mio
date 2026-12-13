@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Stream 是 QUIC 流 需要满足的最小接口，quic-go 与 uquic 的类型都符合。
+// Stream 是 QUIC 流 需要满足的最小接口。
 type Stream interface {
 	io.ReadWriteCloser
 	SetDeadline(time.Time) error

@@ -61,17 +61,29 @@ func relayUDPAssociation(parent context.Context, tunnel net.Conn) {
 			socket = conn.(*net.UDPConn)
 			socket.SetReadDeadline(time.Now().Add(udpTargetIdle))
 			targetsMu.Lock()
-			targets[target] = socket
-			targetsMu.Unlock()
-			readers.Go(func() {
-				defer func() {
-					socket.Close()
-					targetsMu.Lock()
-					delete(targets, target)
-					targetsMu.Unlock()
-				}()
-				relayUDPReplies(ctx, cancel, tunnel, &writeMu, socket)
-			})
+			if existing := targets[target]; existing != nil {
+				targetsMu.Unlock()
+				socket.Close()
+				socket = existing
+			} else if len(targets) >= maxUDPTargets {
+				targetsMu.Unlock()
+				socket.Close()
+				continue
+			} else {
+				targets[target] = socket
+				targetsMu.Unlock()
+				readers.Go(func() {
+					defer func() {
+						socket.Close()
+						targetsMu.Lock()
+						if targets[target] == socket {
+							delete(targets, target)
+						}
+						targetsMu.Unlock()
+					}()
+					relayUDPReplies(ctx, cancel, tunnel, &writeMu, socket)
+				})
+			}
 		}
 		socket.SetWriteDeadline(time.Now().Add(udpIOTimeout))
 		if _, err := socket.Write(payload); err == nil {
@@ -107,6 +119,7 @@ func relayUDPReplies(ctx context.Context, cancel context.CancelFunc, tunnel net.
 		}
 		tunnel.SetWriteDeadline(time.Now().Add(udpIOTimeout))
 		err = protocol.WriteDatagram(tunnel, reply[:size])
+		tunnel.SetWriteDeadline(time.Time{})
 		writeMu.Unlock()
 		if err != nil {
 			cancel()
