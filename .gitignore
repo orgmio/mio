@@ -37,3 +37,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 .vscode/
+
+# Fuck macOS
+.DS_Store
