@@ -34,7 +34,7 @@ func relayUDPAssociation(parent context.Context, tunnel net.Conn) {
 		stop()
 	}()
 
-	dialer := net.Dialer{Timeout: dialTimeout}
+	dialer := newOutboundDialer()
 	buf := make([]byte, protocol.MaxDatagramSize)
 	for ctx.Err() == nil {
 		datagram, err := protocol.ReadDatagram(tunnel, buf)

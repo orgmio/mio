@@ -137,6 +137,11 @@ func (s *Sender) bytesToPacketsCeil(b congestion.ByteCount) uint32 {
 
 func (s *Sender) SetRTTStatsProvider(provider congestion.RTTStatsProvider) {
 	s.rttStats = provider
+	if provider != nil && s.lastSent == invalidPacketNumber && !s.core.hasRTT {
+		if srtt := s.currentSRTTUs(0); srtt > 0 {
+			s.pacingRate = s.core.init(&s.params, usecPerSec, srtt, defaultInitRTTUs, s.cwnd, uint32(max(s.maxDatagramSize, 1)), 0)
+		}
+	}
 }
 
 func (s *Sender) TimeUntilSend(_ congestion.ByteCount) monotime.Time {
@@ -233,6 +238,13 @@ func (s *Sender) OnCongestionEventEx(
 	}
 
 	if newLossEpisode {
+		if s.caState >= caCWR && s.caState != caLoss {
+			// A new packet number window (> endRecoveryAt) suffered loss before
+			// an ACK closed the prior episode; close the prior episode first so
+			// the new round's congestion backoff is not suppressed.
+			s.core.onStateChange(caOpen, s.cwnd)
+			s.caState = caOpen
+		}
 		s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srttUs, ecn || (rttUs > 0 && !s.core.isDelayFlat(uint32(rttUs))))
 		nextState := caRecovery
 		if len(lostPackets) == 0 {
@@ -245,12 +257,18 @@ func (s *Sender) OnCongestionEventEx(
 		if s.lastSent != invalidPacketNumber {
 			s.endRecoveryAt = s.lastSent
 		}
-	} else if len(ackedPackets) > 0 && s.caState >= caCWR {
-		largestAcked := ackedPackets[len(ackedPackets)-1].PacketNumber
-		if s.endRecoveryAt == invalidPacketNumber || largestAcked > s.endRecoveryAt {
-			if s.caState != caLoss || s.cwnd >= s.ssthresh {
-				s.core.onStateChange(caOpen, s.cwnd)
-				s.caState = caOpen
+	} else {
+		if len(lostPackets) > 0 && s.caState == caCWR {
+			s.core.onStateChange(caRecovery, s.cwnd)
+			s.caState = caRecovery
+		}
+		if len(ackedPackets) > 0 && s.caState >= caCWR {
+			largestAcked := ackedPackets[len(ackedPackets)-1].PacketNumber
+			if s.endRecoveryAt == invalidPacketNumber || largestAcked > s.endRecoveryAt {
+				if s.caState != caLoss || s.cwnd >= s.ssthresh {
+					s.core.onStateChange(caOpen, s.cwnd)
+					s.caState = caOpen
+				}
 			}
 		}
 	}

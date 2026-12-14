@@ -44,7 +44,7 @@ func (s *Server) proxy(ctx context.Context, conn net.Conn) {
 	if s.dialContext != nil {
 		remote, err = s.dialContext(ctx, "tcp", target)
 	} else {
-		dialer := net.Dialer{Timeout: dialTimeout}
+		dialer := newOutboundDialer()
 		remote, err = dialer.DialContext(ctx, "tcp", target)
 	}
 	if err != nil {

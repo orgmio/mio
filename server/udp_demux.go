@@ -178,44 +178,45 @@ func (d *demux) handle(addr netip.AddrPort, p *udpPacket, now time.Time) bool {
 	}
 	d.mu.RUnlock()
 
+	// 锁外预先解析 QUIC Initial 标记，既缩短临界区，又保证合法 mio 首包不被未认证流满容阻塞。
+	random, status := initialClientHelloRandom(p.data[:p.n])
+
 	d.mu.Lock()
 	if d.flows == nil {
 		d.mu.Unlock()
 		return false
 	}
 	f := d.flows[addr]
-	if f == nil {
-		if d.unknown >= maxUnknownFlows {
+	if f != nil {
+		f.last.Store(nowNano)
+		switch f.kind {
+		case flowMio:
 			d.mu.Unlock()
+			return d.virtual.push(p)
+		case flowRelay:
+			relay := f.relay
+			d.mu.Unlock()
+			if relay != nil {
+				relay.SetReadDeadline(now.Add(relayIdle))
+				relay.Write(p.data[:p.n])
+			}
 			return false
 		}
-		f = &flow{}
-		d.flows[addr] = f
-		d.unknown++
-	}
-	f.last.Store(nowNano)
-
-	switch f.kind {
-	case flowMio:
-		d.mu.Unlock()
-		return d.virtual.push(p)
-	case flowRelay:
-		relay := f.relay
-		d.mu.Unlock()
-		if relay != nil {
-			relay.SetReadDeadline(now.Add(relayIdle))
-			relay.Write(p.data[:p.n])
-		}
-		return false
 	}
 
-	random, status := initialClientHelloRandom(p.data[:p.n])
 	switch {
 	case status == initialRandom && d.replay.Check(random):
-		f.kind = flowMio
-		d.unknown--
-		queued := f.pending
-		f.pending = nil
+		var queued []*udpPacket
+		if f == nil {
+			f = &flow{kind: flowMio}
+			f.last.Store(nowNano)
+			d.flows[addr] = f
+		} else {
+			f.kind = flowMio
+			d.unknown--
+			queued = f.pending
+			f.pending = nil
+		}
 		d.mu.Unlock()
 		slog.Debug("inbound/mio: quic flow from " + addr.String() + " accepted")
 		for _, q := range queued {
@@ -224,14 +225,30 @@ func (d *demux) handle(addr netip.AddrPort, p *udpPacket, now time.Time) bool {
 			}
 		}
 		return d.virtual.push(p)
-	case status == initialIncomplete && len(f.pending) < maxPending:
+	case status == initialIncomplete && (f == nil || len(f.pending) < maxPending):
+		if f == nil {
+			d.ensureUnknownCapacityLocked()
+			f = &flow{kind: flowPending}
+			f.last.Store(nowNano)
+			d.flows[addr] = f
+			d.unknown++
+		}
 		f.pending = append(f.pending, p)
 		d.mu.Unlock()
 		return true
 	default:
-		queued := f.pending
-		f.pending = nil
-		f.kind = flowRelay
+		var queued []*udpPacket
+		if f == nil {
+			d.ensureUnknownCapacityLocked()
+			f = &flow{kind: flowRelay}
+			f.last.Store(nowNano)
+			d.flows[addr] = f
+			d.unknown++
+		} else {
+			queued = f.pending
+			f.pending = nil
+			f.kind = flowRelay
+		}
 		d.mu.Unlock()
 
 		relay := d.openRelay(addr)
@@ -259,6 +276,33 @@ func (d *demux) handle(addr netip.AddrPort, p *udpPacket, now time.Time) bool {
 			relay.Write(p.data[:p.n])
 		}
 		return false
+	}
+}
+
+// ensureUnknownCapacityLocked 在未认证流达到上限时淘汰最久未活跃的一条未认证流，
+// 防止伪造源地址占满表后产生“静默丢包不回落真站”的主动探测旁路特征。调用时须持有 d.mu。
+func (d *demux) ensureUnknownCapacityLocked() {
+	for d.unknown >= maxUnknownFlows {
+		var oldestAddr netip.AddrPort
+		var oldestFlow *flow
+		var oldestTime int64
+		for addr, f := range d.flows {
+			if f.kind == flowMio {
+				continue
+			}
+			last := f.last.Load()
+			if oldestFlow == nil || last < oldestTime {
+				oldestAddr = addr
+				oldestFlow = f
+				oldestTime = last
+			}
+		}
+		if oldestFlow == nil {
+			return
+		}
+		oldestFlow.close()
+		d.unknown--
+		delete(d.flows, oldestAddr)
 	}
 }
 

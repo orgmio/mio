@@ -1,16 +1,14 @@
-// Package cubo implements the Cubo rate-and-delay congestion control for QUIC.
+// Package cubo implements the Cubo v0.2.2 rate-and-delay congestion control for QUIC.
 //
-// core.go is a Go port of the fixed-point engine in libcubo (src/cubo_core.c).
-// The state machine, thresholds and units are kept identical so that the two
-// implementations can be compared directly:
-//
+// core.go is a Go port of the fixed-point engine in libcubo v0.2.2 (src/cubo_core.c):
 //   - rates are stored in units of 64 bytes/second;
 //   - gains are Q8 fixed point (256 == 1.0x);
-//   - several fields intentionally alias each other, exactly like the unions in
-//     struct cubo_state (see the comments on coreState).
+//   - state transitions, thresholds, knee-seeking cruise lock, timely RTT
+//     calibration / iso-throughput micro-skim, and differentiated loss /
+//     contesting dynamics match libcubo v0.2.2.
 //
 // The QUIC specific glue (packet-timed delivery sampling, pacing, loss episodes)
-// lives in sender.go and sampler.go.
+// lives in sender.go, pacer.go, and sampler.go.
 package cubo
 
 const (
@@ -25,10 +23,10 @@ const (
 	u16Max     = uint32(^uint16(0))
 
 	fastGain         = uint32(709) // ~2.77x fast pipe opening
-	probeGain        = uint32(340) // ~1.33x continuous probing
-	holdGain         = uint32(256)
-	gentleReliefGain = uint32(244)
-	refRTTGain       = uint32(192)
+	probeGain        = uint32(340) // ~1.33x continuous active probing
+	skimDrainGain    = uint32(246) // ~0.961x iso-throughput queue skim & RTT check
+	gentleReliefGain = uint32(244) // ~0.953x subtle relief on bloated queue
+	refRTTGain       = uint32(192) // 0.75x lightweight min_rtt refresh
 
 	defaultPlateauRounds = uint32(2)
 	maxPlateauRounds     = uint32(31)
@@ -36,20 +34,20 @@ const (
 	fastFlatRounds       = uint8(2)
 	refRTTIntervalMs     = uint32(15000)
 	refRTTDurationMs     = uint32(120)
+	timelyRTTCheckMs     = uint32(2500)
 	defaultHoldDelayPct  = uint32(225)
 	defaultFlatLossPct   = uint32(1)
 	defaultCongLossPct   = uint32(10)
 	lowQueueFloorUs      = uint32(1500)
 	infiniteSsthresh     = uint32(0x7fffffff)
 
-	flatLossCooldownMs   = uint32(1000)
-	plateauHoldMs        = uint32(1000)
-	shortRTTUs           = uint32(2000)
-	shortRTTLossCapPct   = uint32(103)
-	maxProbeStepIndex    = 2
-	probeStepsLen        = 3
-	fallbackMSS          = uint32(1200)
-	bandwidthTrackedMask = ^uint32(0)
+	flatLossCooldownMs = uint32(1000)
+	plateauHoldMs      = uint32(1000)
+	shortRTTUs         = uint32(2000)
+	shortRTTLossCapPct = uint32(103)
+	maxProbeStepIndex  = 2
+	probeStepsLen      = 3
+	fallbackMSS        = uint32(1200)
 )
 
 var probeSteps = [probeStepsLen]uint32{2, 4, 8}
@@ -158,31 +156,32 @@ func (m *minmax) runningMax(win, t, meas uint32) uint32 {
 	return m.subwinUpdate(win, val)
 }
 
-// coreState mirrors struct cubo_state.
-//
-// Aliased fields (unions in the C implementation):
-//
-//	fastBaseBW  == probeDelivered == preDipRate
-//	lastRTTUs   == refRTTMinUs
-//	doneMs      == refRTTDoneMs == flatLossUntilMs == probeDoneMs
-//	safeRate    == flatLossBaseline == plateauPacingRate
+// coreState mirrors struct cubo_state in libcubo v0.2.2, keeping union members
+// isolated in dedicated fields since userspace Go has no 88-byte icsk_ca_priv cap.
 type coreState struct {
-	maxBW      minmax
-	targetRate uint32
-	roundBWHi  uint32
-	fastBaseBW uint32
+	maxBW          minmax
+	targetRate     uint32
+	roundBWHi      uint32
+	fastBaseBW     uint32
+	probeDelivered uint32
+	preDipRate     uint32
 
 	minRTTUs      uint32
 	minRTTStampMs uint32
 	lastRTTUs     uint32
+	refRTTMinUs   uint32
 	prevSRTTUs    uint32
 
-	nextRTTDelivered uint32
-	roundCnt         uint32
-	savedCwnd        uint32
-	doneMs           uint32
-	safeRate         uint32
-	plateauRate      uint32
+	nextRTTDelivered  uint32
+	roundCnt          uint32
+	savedCwnd         uint32
+	refRTTDoneMs      uint32
+	flatLossUntilMs   uint32
+	probeDoneMs       uint32
+	safeRate          uint32
+	flatLossBaseline  uint32
+	plateauPacingRate uint32
+	plateauRate       uint32
 
 	extraAckedPkts uint32
 	roundDelivered uint32
@@ -190,19 +189,22 @@ type coreState struct {
 
 	hasRTT, roundStart, idleRestart, episodeCut, recoveringDip bool
 	refArmed, refDrained, refAborted, hasFlatLoss, contesting  bool
-	rttVerified, probeActive, holdProbe                        bool
+	rttVerified, probeActive, probeWait, holdProbe             bool
+	cruiseLock, skimActive                                     bool
 
-	phase          phase
-	caStatePrev    caState
-	probeStep      uint32
-	probeRounds    uint8
-	cleanRounds    uint8
-	stallRounds    uint8
-	flatLoss       flatLossState
-	plateauRounds  uint8
-	plateauBackoff uint8
-	shortBackoff   uint8
-	shortClean     uint8
+	phase            phase
+	caStatePrev      caState
+	probeStep        uint32
+	probeRounds      uint8
+	cleanRounds      uint8
+	stallRounds      uint8
+	skimRounds       uint8
+	flatLoss         flatLossState
+	plateauRounds    uint8
+	plateauBackoff   uint8
+	shortBackoff     uint8
+	shortClean       uint8
+	routeShiftRounds uint8
 }
 
 // ackIn mirrors struct cubo_ack_in.
@@ -225,11 +227,11 @@ type ackOut struct {
 	cwnd       uint32
 }
 
-func (in *ackIn) deliveredBytes() uint64 {
+func (in *ackIn) deliveredBytes(mss uint32) uint64 {
 	if in.rsDeliveredBytes > 0 {
 		return in.rsDeliveredBytes
 	}
-	return uint64(in.rsDelivered) * uint64(safeMSS(in.mss))
+	return uint64(in.rsDelivered) * uint64(mss)
 }
 
 func nowMs(nowUs uint64) uint32 {
@@ -366,9 +368,6 @@ func (c *coreState) isDelayFlat(srttUs uint32) bool {
 		c.prevSRTTUs > 0 && srttUs <= c.prevSRTTUs
 }
 
-// isQueueLow is kept as the sender-facing name for isDelayFlat.
-func (c *coreState) isQueueLow(srttUs uint32) bool { return c.isDelayFlat(srttUs) }
-
 func (c *coreState) isAckQueued(in *ackIn) bool {
 	if !c.isDelayFlat(in.srttUs) {
 		return true
@@ -390,45 +389,21 @@ func (c *coreState) isDelayElevated(p *params, srttUs uint32) bool {
 
 func (c *coreState) isShortRTT() bool { return c.minRTTUs > 0 && c.minRTTUs <= shortRTTUs }
 
-func (c *coreState) pacingGainQ8(p *params, srttUs uint32) uint32 {
-	bw := c.maxBW.get()
-	switch c.phase {
-	case phaseFastStart:
-		return p.startupGain
-	case phaseRefRTT:
-		return refRTTGain
-	}
-	if bw > 0 && c.targetRate > 0 {
-		return uint32(clamp(uint64(c.targetRate)<<gainShift/uint64(bw), 128, 1024))
-	}
-	if c.isDelayElevated(p, srttUs) {
-		return holdGain
-	}
-	return p.probeGain
-}
-
-func (c *coreState) cwndGainQ8(p *params) uint32 {
-	switch c.phase {
-	case phaseFastStart:
-		return p.startupGain
-	case phaseRefRTT:
-		return gainUnit / 2
-	}
-	return gainUnit + 32
-}
-
 func (c *coreState) cancelProbe() {
 	if c.probeActive {
 		c.targetRate = c.safeRate
-		c.probeActive, c.holdProbe = false, false
-		c.doneMs = 0
+		c.probeActive, c.holdProbe, c.probeWait = false, false, false
+		if c.phase == phaseActiveProbe && c.flatLoss == flatLossIdle {
+			c.probeDoneMs = 0
+		}
 		c.probeStep = 0
 	}
 }
 
 func (c *coreState) clearFlatLossTrial() {
-	if c.flatLoss != flatLossIdle && !c.probeActive {
-		c.doneMs = 0
+	if c.flatLoss != flatLossIdle && c.phase != phaseRefRTT && !c.probeActive {
+		c.probeDoneMs = 0
+		c.probeWait = false
 	}
 	c.flatLoss = flatLossIdle
 	c.plateauRounds = 0
@@ -451,7 +426,7 @@ func (c *coreState) finishFlatLossRound(in *ackIn) {
 		return
 	}
 	if c.flatLoss == flatLossSkipPartial {
-		c.safeRate = max(c.safeRate, c.roundLossBp()) // flat_loss_baseline
+		c.flatLossBaseline = max(c.flatLossBaseline, c.roundLossBp())
 		c.flatLoss = flatLossMeasure
 		return
 	}
@@ -459,38 +434,43 @@ func (c *coreState) finishFlatLossRound(in *ackIn) {
 		return
 	}
 	lossBp := c.roundLossBp()
-	baseline := c.safeRate
+	baseline := c.flatLossBaseline
 	c.clearFlatLossTrial()
 	if lossBp == 0 {
-		c.targetRate = c.fastBaseBW // pre_dip_rate
+		// If baseline loss was significant (>= 1.5%) and a 1-2% dip completely
+		// eliminated loss, we were hugging a sharp policer/buffer cliff: keep
+		// the clean post-dip rate instead of oscillating back into drops.
+		if baseline < 150 {
+			c.targetRate = c.preDipRate
+		}
 	} else if uint64(lossBp)*4 > uint64(baseline)*3 {
 		// No 25% relative improvement: resume the pre-trial rate.
-		c.targetRate = c.fastBaseBW
+		c.targetRate = c.preDipRate
 		c.flatLoss = flatLossCooldown
-		c.doneMs = deadlineMs(nowMs(in.nowUs), flatLossCooldownMs)
+		c.flatLossUntilMs = deadlineMs(nowMs(in.nowUs), flatLossCooldownMs)
 	}
 }
 
-func (c *coreState) plateauPacingRate(pct uint32) uint32 {
+func (c *coreState) calcPlateauPacingRate(pct uint32) uint32 {
 	return uint32(min(uint64(u32Max), uint64(c.plateauRate)*uint64(pct)/100))
 }
 
 func (c *coreState) holdPlateau(now uint32) {
-	c.targetRate = c.plateauPacingRate(101)
+	c.targetRate = c.calcPlateauPacingRate(101)
 	c.flatLoss = flatLossPlateau
-	c.doneMs = deadlineMs(now, plateauHoldMs<<c.plateauBackoff)
+	c.flatLossUntilMs = deadlineMs(now, plateauHoldMs<<c.plateauBackoff)
 }
 
 func (c *coreState) recheckPlateau(in *ackIn) {
 	rate := c.roundBWHi
 	now := nowMs(in.nowUs)
-	expired := int32(now-c.doneMs) >= 0
+	expired := int32(now-c.flatLossUntilMs) >= 0
 
 	if in.caState == caCWR || in.rsRTTUs <= 0 {
 		return
 	}
 	if !in.isAppLimited && rate > 0 && uint64(rate)*100 < uint64(c.plateauRate)*97 {
-		c.targetRate = c.plateauPacingRate(101)
+		c.targetRate = c.calcPlateauPacingRate(101)
 		c.clearFlatLossTrial()
 		return
 	}
@@ -510,9 +490,9 @@ func (c *coreState) recheckPlateau(in *ackIn) {
 			c.holdPlateau(now)
 		}
 	} else if expired && !in.isAppLimited && in.caState != caLoss {
-		c.targetRate = c.plateauPacingRate(103)
+		c.targetRate = c.calcPlateauPacingRate(103)
 		c.flatLoss = flatLossReprobe
-		c.doneMs = deadlineMs(now, 2*max(in.srttUs/1000, 1))
+		c.flatLossUntilMs = deadlineMs(now, 2*max(in.srttUs/1000, 1))
 	}
 }
 
@@ -534,7 +514,7 @@ func (c *coreState) startShortLossHold(in *ackIn, bw uint32) {
 	c.shortClean = 0
 	c.cleanRounds = 0
 	c.recoveringDip = false
-	c.doneMs = deadlineMs(nowMs(in.nowUs), holdMs)
+	c.flatLossUntilMs = deadlineMs(nowMs(in.nowUs), holdMs)
 	if c.shortBackoff < 3 {
 		c.shortBackoff++
 	}
@@ -554,9 +534,12 @@ func (c *coreState) finishShortLossRound(in *ackIn) {
 	if c.shortClean < 3 {
 		c.shortClean++
 	}
-	if c.shortClean == 3 && in.caState < caCWR && int32(nowMs(in.nowUs)-c.doneMs) >= 0 {
+	if c.shortClean == 3 && in.caState < caCWR && int32(nowMs(in.nowUs)-c.flatLossUntilMs) >= 0 {
 		c.flatLoss = flatLossIdle
-		c.doneMs = 0
+		if c.phase != phaseRefRTT {
+			c.probeDoneMs = 0
+			c.probeWait = false
+		}
 		c.hasFlatLoss = false
 	}
 }
@@ -579,7 +562,9 @@ func (c *coreState) checkDeliveryPlateau(p *params, in *ackIn) {
 	}
 
 	// Only count rounds where an upward probe sent materially more than the
-	// pipe delivered, with loss and no evidence of queue growth.
+	// pipe delivered, with loss and no evidence of queue growth. Allow
+	// evaluation during recoveringDip so consecutive flat-loss rounds can
+	// accumulate and lock onto a policer plateau.
 	if c.probeActive || c.contesting || c.stallRounds > 0 || in.isAppLimited ||
 		in.caState == caCWR || in.caState == caLoss || in.rsRTTUs <= 0 ||
 		c.isAckQueued(in) || c.roundLosses == 0 || rate == 0 ||
@@ -591,7 +576,7 @@ func (c *coreState) checkDeliveryPlateau(p *params, in *ackIn) {
 		uint64(rate)*100 < uint64(c.plateauRate)*99 ||
 		uint64(rate)*100 > uint64(c.plateauRate)*101 {
 		c.plateauRate = rate
-		c.safeRate = uint32(min(pacing, uint64(u32Max))) // plateau_pacing_rate
+		c.plateauPacingRate = uint32(min(pacing, uint64(u32Max)))
 		c.plateauRounds = 1
 		return
 	}
@@ -599,7 +584,7 @@ func (c *coreState) checkDeliveryPlateau(p *params, in *ackIn) {
 		c.plateauRounds++
 	}
 	if uint32(c.plateauRounds) < rounds ||
-		(pacing*100 < uint64(c.safeRate)*103 &&
+		(pacing*100 < uint64(c.plateauPacingRate)*103 &&
 			!(c.isShortRTT() && pacing >= uint64(rate)*uint64(shortRTTLossCapPct)/100)) {
 		return
 	}
@@ -619,17 +604,22 @@ func (c *coreState) enterActiveProbe(initRate uint32) {
 	} else {
 		c.targetRate = bw
 	}
-	c.doneMs = 0
+	c.probeDoneMs = 0
+	c.probeWait = false
 	c.lastRTTUs = 0
 	c.prevSRTTUs = 0
 	c.roundBWHi = 0
 	c.cleanRounds = 0
 	c.stallRounds = 0
 	c.probeRounds = 0
+	c.cruiseLock = false
+	c.skimActive = false
+	c.skimRounds = 0
+	c.routeShiftRounds = 0
 	c.contesting = false
 }
 
-func (c *coreState) resetContractedBW(newBW64 uint32) uint32 {
+func (c *coreState) resetContractedBW(newBW64, mss uint32) uint32 {
 	cur := c.maxBW.reset(c.roundCnt, newBW64)
 	c.cancelProbe()
 	c.probeStep = 0
@@ -638,8 +628,17 @@ func (c *coreState) resetContractedBW(newBW64 uint32) uint32 {
 	c.cleanRounds = 0
 	c.stallRounds = 0
 	c.probeRounds = 0
+	c.cruiseLock = false
+	c.skimActive = false
+	c.skimRounds = 0
 	c.hasFlatLoss = false
 	c.contesting = false
+
+	// Cap savedCwnd so undoCwnd cannot resurrect a pre-collapse giant window.
+	newBDP := c.bdpPkts(mss)
+	if capSaved := newBDP + max(newBDP>>2, 4); c.savedCwnd > capSaved {
+		c.savedCwnd = max(minCwndPackets, capSaved)
+	}
 	return cur
 }
 
@@ -683,10 +682,10 @@ func (c *coreState) onActiveProbeRound(p *params, in *ackIn, mss uint32, curBW *
 	}
 	if c.flatLoss < flatLossCooldown {
 		if !heavy {
-			if c.cleanRounds < 16 {
+			if c.cleanRounds < 15 {
 				c.cleanRounds++
 			}
-			if c.cleanRounds >= 6 && !c.isDelayElevated(p, in.srttUs) {
+			if c.cleanRounds >= 8 && !c.isDelayElevated(p, in.srttUs) && c.isDelayFlat(in.srttUs) {
 				c.contesting = false
 			}
 		} else {
@@ -716,21 +715,18 @@ func (c *coreState) onActiveProbeRound(p *params, in *ackIn, mss uint32, curBW *
 		c.stallRounds = 0
 		return false
 	}
-	if c.stallRounds < 7 {
+	if c.stallRounds < 3 {
 		c.stallRounds++
 	}
 	if c.stallRounds >= 3 || (c.stallRounds >= 2 && c.isAckQueued(in)) {
-		*curBW = c.resetContractedBW(c.roundBWHi)
+		*curBW = c.resetContractedBW(c.roundBWHi, mss)
 		return true
 	}
 	return false
 }
 
 func (c *coreState) sampleBW64(in *ackIn, mss, curBW uint32) uint32 {
-	bytes := in.deliveredBytes()
-	if in.rsDeliveredBytes == 0 {
-		bytes = uint64(in.rsDelivered) * uint64(mss)
-	}
+	bytes := in.deliveredBytes(mss)
 	eff := uint32(in.rsIntervalUs)
 
 	// Filter sub-RTT ACK compression spikes.
@@ -806,7 +802,7 @@ func (c *coreState) updateMeasurements(p *params, in *ackIn) bool {
 		curBW > 0 && c.isAckQueued(in) && sample < curBW>>1 &&
 		((in.rsLosses >= 8 && uint32(in.rsLosses)*2 >= in.rsDelivered) ||
 			(c.roundLosses >= 8 && c.roundDelivered >= 20 && c.roundLosses*2 >= c.roundDelivered)) {
-		c.resetContractedBW(sample)
+		c.resetContractedBW(sample, mss)
 		return true
 	}
 
@@ -818,7 +814,7 @@ func (c *coreState) updateMeasurements(p *params, in *ackIn) bool {
 			(c.targetRate == 0 || c.contesting || c.hasFlatLoss) &&
 			newMax > c.targetRate && in.caState < caCWR {
 			c.targetRate = newMax
-			if newMax > prev && c.isDelayFlat(in.srttUs) && c.cleanRounds < 16 {
+			if newMax > prev && c.isDelayFlat(in.srttUs) && c.cleanRounds < 15 {
 				c.cleanRounds++
 			}
 		}
@@ -828,45 +824,123 @@ func (c *coreState) updateMeasurements(p *params, in *ackIn) bool {
 
 func (c *coreState) updateMinRTT(p *params, in *ackIn, now uint32) {
 	srtt := in.srttUs
-	expired := false
+	bdp := c.bdpPkts(in.mss)
+	watchdogExpired := false
+	timelyDue := false
+
 	if c.hasRTT {
-		age := int32(now - c.minRTTStampMs)
 		interval := p.probeRTTIntervalMs
+		age := int32(now - c.minRTTStampMs)
 		// Late-joiner anti-lock-in.
 		if !c.rttVerified && (c.hasFlatLoss || c.contesting) {
-			interval = min(interval, 2500)
+			interval = min(interval, timelyRTTCheckMs)
 		}
-		expired = age >= int32(interval)
+		watchdogExpired = age >= int32(interval)
+		timelyDue = age >= int32(min(interval, timelyRTTCheckMs))
 	}
 
 	if in.rsRTTUs > 0 {
 		rtt := uint32(in.rsRTTUs)
 		if !c.hasRTT || rtt < c.minRTTUs {
-			c.minRTTUs, c.minRTTStampMs, c.hasRTT = rtt, now, true
+			c.minRTTUs, c.minRTTStampMs = rtt, now
+			c.routeShiftRounds, c.skimActive, c.skimRounds = 0, false, 0
+			c.hasRTT = true
 			return
 		}
-		// Refresh in place when no loss and RTT sits at the baseline floor.
-		if c.phase != phaseRefRTT && expired && c.flatLoss == flatLossIdle &&
-			c.roundLosses == 0 && !c.contesting &&
-			rtt <= c.minRTTUs+max(c.minRTTUs>>4, 1000) {
-			c.minRTTUs, c.minRTTStampMs = rtt, now
-			c.rttVerified = true
-			return
+
+		// Opportunistic zero-cost piggyback refresh when flight naturally
+		// dips below ~87.5% BDP or RTT sits right on the propagation floor.
+		if c.phase != phaseRefRTT && c.flatLoss == flatLossIdle &&
+			c.roundLosses == 0 && in.rsLosses == 0 && !c.contesting {
+			nearFloor := rtt <= c.minRTTUs+max(c.minRTTUs>>4, 1000)
+			underloadedPipe := bdp >= minCwndPackets &&
+				(in.isAppLimited || c.skimActive) &&
+				in.packetsInFlight <= (bdp*7)>>3
+
+			if (nearFloor && (timelyDue || watchdogExpired)) || (underloadedPipe && timelyDue) {
+				c.minRTTUs, c.minRTTStampMs = rtt, now
+				c.routeShiftRounds, c.skimActive, c.skimRounds = 0, false, 0
+				c.rttVerified = true
+				return
+			}
+		}
+
+		// Event-driven upward route-shift detector.
+		if c.roundStart && c.phase == phaseActiveProbe &&
+			!c.probeActive && !c.contesting &&
+			c.roundLosses == 0 && srtt > 0 && !c.isDelayFlat(srtt) {
+			var diff uint32
+			if rtt > srtt {
+				diff = rtt - srtt
+			} else {
+				diff = srtt - rtt
+			}
+			if diff <= max(srtt>>4, 500) {
+				if c.routeShiftRounds < 3 {
+					c.routeShiftRounds++
+				}
+			} else {
+				c.routeShiftRounds = 0
+			}
 		}
 	} else if !c.hasRTT && srtt > 0 {
 		c.minRTTUs, c.minRTTStampMs, c.hasRTT = srtt, now, true
 		return
 	}
 
-	if expired && c.phase == phaseActiveProbe && c.flatLoss == flatLossIdle &&
+	// Timely iso-throughput micro-skim or in-place upward baseline shift calibration.
+	if c.phase == phaseActiveProbe && !c.skimActive &&
+		!c.contesting && !c.probeActive &&
+		c.flatLoss == flatLossIdle && in.caState < caCWR &&
+		!c.isDelayFlat(srtt) && !watchdogExpired {
+		hasSelfQueue := bdp >= minCwndPackets &&
+			in.packetsInFlight > bdp+max(bdp>>2, 4) &&
+			uint64(in.packetsInFlight)*uint64(c.minRTTUs) >
+				uint64(bdp)*uint64(srtt)+uint64(max(bdp>>3, 2))*uint64(c.minRTTUs)
+
+		if hasSelfQueue && (timelyDue || c.routeShiftRounds >= 3) {
+			c.skimActive = true
+			c.skimRounds = 0
+		} else if !hasSelfQueue && timelyDue && c.routeShiftRounds >= 3 &&
+			in.rsRTTUs > 0 && c.roundLosses == 0 && in.rsLosses == 0 {
+			c.minRTTUs = uint32(in.rsRTTUs)
+			c.minRTTStampMs = now
+			c.routeShiftRounds = 0
+			c.rttVerified = true
+			return
+		}
+	}
+
+	if c.skimActive {
+		hasSelfQueue := bdp >= minCwndPackets && in.packetsInFlight > bdp+max(bdp>>3, 4)
+		if c.contesting || in.caState >= caCWR || !hasSelfQueue || c.isDelayFlat(srtt) {
+			if (c.isDelayFlat(srtt) || (!hasSelfQueue && c.routeShiftRounds >= 3)) &&
+				in.rsRTTUs > 0 && !c.contesting && in.caState < caCWR {
+				c.minRTTUs = uint32(in.rsRTTUs)
+				c.minRTTStampMs = now
+				c.rttVerified = true
+			}
+			c.skimActive, c.skimRounds, c.routeShiftRounds = false, 0, 0
+		} else if c.roundStart {
+			if c.skimRounds == 0 {
+				c.skimRounds = 1
+			} else {
+				c.skimActive, c.skimRounds, c.routeShiftRounds = false, 0, 0
+			}
+		}
+	}
+
+	// Watchdog fallback (default 15s).
+	if watchdogExpired && c.phase == phaseActiveProbe && c.flatLoss == flatLossIdle &&
 		in.caState < caCWR && !c.idleRestart &&
 		(!c.isDelayFlat(srtt) || !c.rttVerified) {
 		c.savedCwnd = in.cwnd
 		c.cancelProbe()
+		c.skimActive, c.skimRounds, c.cruiseLock = false, 0, false
 		c.phase = phaseRefRTT
 		c.refArmed, c.refDrained, c.refAborted = false, false, false
-		c.doneMs = deadlineMs(now, 1000) // ref_rtt_done_ms
-		c.lastRTTUs = 0                  // ref_rtt_min_us
+		c.refRTTDoneMs = deadlineMs(now, 1000)
+		c.refRTTMinUs = 0
 	}
 }
 
@@ -875,6 +949,19 @@ func (c *coreState) checkFastStartDone(p *params, in *ackIn) {
 		return
 	}
 	curBW := c.maxBW.get()
+
+	// Explicit ECN / CWR during FAST_START must exit exponential ramp immediately.
+	if in.caState == caCWR && curBW > 0 {
+		keep := 100 - min(p.congLossPct, 50)
+		initRate := curBW
+		if c.isAckQueued(in) {
+			initRate = uint32(uint64(curBW) * uint64(keep) / 100)
+		}
+		c.roundDelivered, c.roundLosses = 0, 0
+		c.enterActiveProbe(initRate)
+		c.episodeCut = true
+		return
+	}
 
 	// Immediate mid-round exit on sub-2ms paths on burst overflow / queue.
 	if !c.roundStart {
@@ -898,17 +985,17 @@ func (c *coreState) checkFastStartDone(p *params, in *ackIn) {
 		(c.isShortRTT() && c.roundCnt >= 3 && c.roundLosses >= 8 && c.roundLosses*100 >= deliv*10)
 
 	severeQueue := c.roundCnt >= 4 && c.hasRTT && c.minRTTUs > 0 &&
-		uint64(in.srttUs) > uint64(c.minRTTUs)*9>>2 &&
+		uint64(in.srttUs) > (uint64(c.minRTTUs)*9)>>2 &&
 		in.srttUs-c.minRTTUs > 35000
 
 	plateau := false
 	if curBW > 0 && !in.isAppLimited {
-		thresh := uint64(c.fastBaseBW) * 5 >> 2
+		thresh := (uint64(c.fastBaseBW) * 5) >> 2
 		if uint64(curBW) >= thresh {
 			c.fastBaseBW = curBW
 			c.stallRounds = 0
 		} else {
-			if c.stallRounds < 7 {
+			if c.stallRounds < 3 {
 				c.stallRounds++
 			}
 			if c.stallRounds >= 3 || (c.stallRounds >= fastFlatRounds && !c.isDelayFlat(in.srttUs)) {
@@ -933,7 +1020,10 @@ func (c *coreState) resetRefRTTState() {
 	c.refArmed, c.refDrained = false, false
 	c.lastRTTUs = 0
 	c.prevSRTTUs = 0
-	c.doneMs = 0
+	if c.flatLoss == flatLossIdle {
+		c.probeDoneMs = 0
+		c.probeWait = false
+	}
 }
 
 func (c *coreState) runRefRTT(p *params, in *ackIn, now uint32, cwnd *uint32) {
@@ -945,26 +1035,26 @@ func (c *coreState) runRefRTT(p *params, in *ackIn, now uint32, cwnd *uint32) {
 	}
 	if c.refDrained && in.rsRTTUs > 0 {
 		rtt := uint32(in.rsRTTUs)
-		if c.lastRTTUs == 0 || rtt < c.lastRTTUs {
-			c.lastRTTUs = rtt // ref_rtt_min_us
+		if c.refRTTMinUs == 0 || rtt < c.refRTTMinUs {
+			c.refRTTMinUs = rtt
 		}
 	}
 	if !c.refArmed {
-		timedOut := int32(now-c.doneMs) >= 0
+		timedOut := int32(now-c.refRTTDoneMs) >= 0
 		if c.refDrained || timedOut {
 			rttMs := uint32(10)
 			if in.srttUs > 0 {
 				rttMs = (in.srttUs + 999) / 1000
 			}
-			c.doneMs = deadlineMs(now, max(p.probeRTTDurationMs, rttMs))
+			c.refRTTDoneMs = deadlineMs(now, max(p.probeRTTDurationMs, rttMs))
 			c.refArmed = true
 		}
 		*cwnd = max(target, min(*cwnd, in.packetsInFlight+in.ackedSacked))
 		return
 	}
-	if int32(now-c.doneMs) >= 0 {
-		if c.refDrained && c.lastRTTUs > 0 {
-			c.minRTTUs = c.lastRTTUs
+	if int32(now-c.refRTTDoneMs) >= 0 {
+		if c.refDrained && c.refRTTMinUs > 0 {
+			c.minRTTUs = c.refRTTMinUs
 			c.hasRTT = true
 		} else if in.rsRTTUs > 0 && uint32(in.rsRTTUs) < c.minRTTUs {
 			c.minRTTUs = uint32(in.rsRTTUs)
@@ -983,52 +1073,76 @@ func (c *coreState) runBandwidthProbe(p *params, in *ackIn, feedbackOK, hold boo
 	step := c.probeStep
 	now := nowMs(in.nowUs)
 	rttMs := max(in.srttUs/1000, 1)
-	expired := int32(now-c.doneMs) >= 0
+	curBW := c.maxBW.get()
+
+	var expired bool
+	if c.probeActive {
+		expired = int32(now-c.probeDoneMs) >= 0
+	} else {
+		expired = !c.probeWait || int32(now-c.probeDoneMs) >= 0
+	}
 
 	if c.probeActive {
-		if int32(now-c.doneMs) <= 0 && feedbackOK && !in.isAppLimited && in.rsRTTUs > 0 &&
+		if !expired && feedbackOK && !in.isAppLimited && in.rsRTTUs > 0 &&
 			in.rsDelivered > 0 && in.rsIntervalUs > 0 &&
-			int32(in.priorDelivered-c.fastBaseBW) >= 0 { // probe_delivered
-			eff := uint32(in.rsIntervalUs)
-			bytes := uint64(in.rsDelivered) * uint64(safeMSS(in.mss))
-			if in.rsDeliveredBytes > 0 {
-				bytes = in.rsDeliveredBytes
-			}
-			if c.hasRTT && c.minRTTUs > 0 && eff < c.minRTTUs {
-				eff = c.minRTTUs
-			}
-			sample := bytes * bwUsecNum / uint64(eff)
-			validated := uint32(min(sample, uint64(c.targetRate)))
+			int32(in.priorDelivered-c.probeDelivered) >= 0 {
+			sample := c.sampleBW64(in, safeMSS(in.mss), curBW)
+			validated := min(sample, c.targetRate)
 			if validated > c.safeRate && uint64(validated-c.safeRate)*2 >= uint64(c.targetRate-c.safeRate) {
 				c.cancelProbe()
 				c.targetRate = validated
 				c.shortBackoff = 0
+				c.cruiseLock = false
 				if hold {
-					c.doneMs = deadlineMs(now, 2*rttMs)
+					c.probeDoneMs = deadlineMs(now, 2*rttMs)
+					c.probeWait = true
 				} else {
 					c.probeStep = min(step+1, maxProbeStepIndex)
 				}
 				return
 			}
 		}
+
+		// Knee-seeking cruise lock: upward probe hit rising queue delay without
+		// losses while not squeezed by a competing neighbor.
+		if !feedbackOK && in.rsLosses == 0 && !in.isAppLimited &&
+			!c.contesting && c.probeRounds >= 2 && curBW > 0 && c.isAckQueued(in) {
+			latestBW := c.roundBWHi
+			if in.rsDelivered > 0 && in.rsIntervalUs > 0 {
+				latestBW = c.sampleBW64(in, safeMSS(in.mss), curBW)
+			}
+			if latestBW > 0 && uint64(latestBW)*100 < uint64(curBW)*92 &&
+				in.srttUs > c.prevSRTTUs && c.prevSRTTUs > 0 {
+				c.cancelProbe()
+				c.contesting = true
+				c.cruiseLock = false
+				return
+			}
+			c.cancelProbe()
+			c.targetRate = curBW
+			c.cruiseLock = true
+			return
+		}
+
 		if expired || !feedbackOK || in.isAppLimited {
 			c.cancelProbe()
 			mult := uint32(1)
 			if hold {
 				mult = 8
 			}
-			c.doneMs = deadlineMs(now, mult*rttMs)
+			c.probeDoneMs = deadlineMs(now, mult*rttMs)
+			c.probeWait = true
 		}
 		return
 	}
 
-	if feedbackOK && !in.isAppLimited && in.rsRTTUs > 0 && (c.doneMs == 0 || expired) {
+	if feedbackOK && !in.isAppLimited && in.rsRTTUs > 0 && expired {
 		g := probeSteps[step]
 		if hold {
 			g = 2
 		}
 		pg := max(p.probeGain, gainUnit+1)
-		gain := min(g, ((pg-gainUnit)*100+255)>>gainShift)
+		gain := min(g, uint32(((uint64(pg-gainUnit)*100)+255)>>gainShift))
 		cand := uint64(c.targetRate) + max(uint64(c.targetRate)*uint64(gain)/100, 1)
 		if in.maxPacingRate > 0 {
 			cand = min(cand, in.maxPacingRate>>bwShift)
@@ -1037,14 +1151,15 @@ func (c *coreState) runBandwidthProbe(p *params, in *ackIn, feedbackOK, hold boo
 		if cand <= uint64(c.targetRate) {
 			return
 		}
-		// Each probe lasts at most two RTTs and samples must start after the
-		// delivery watermark.
+		// Keep each probe in flight for at most two RTTs; samples must start
+		// at or after the delivery watermark.
 		c.safeRate = c.targetRate
 		c.targetRate = uint32(cand)
-		c.fastBaseBW = in.delivered // probe_delivered
+		c.probeDelivered = in.delivered
 		c.plateauRounds = 0
-		c.doneMs = deadlineMs(now, 2*rttMs)
+		c.probeDoneMs = deadlineMs(now, 2*rttMs)
 		c.probeActive = true
+		c.probeWait = true
 		if hold {
 			c.holdProbe = true
 		}
@@ -1066,10 +1181,12 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 	if in.caState == caCWR {
 		// Treat an explicit congestion signal as a congestion episode.
 		c.cancelProbe()
+		c.cruiseLock = false
+		c.skimActive = false
 		if !c.episodeCut || c.flatLoss != flatLossIdle {
 			anchor := c.targetRate
 			if c.recoveringDip {
-				anchor = c.fastBaseBW // pre_dip_rate
+				anchor = c.preDipRate
 			}
 			keep := 100 - min(p.congLossPct, 70)
 			c.targetRate = uint32(max(uint64(1), uint64(anchor)*uint64(keep)/100))
@@ -1093,7 +1210,7 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 		return
 	}
 
-	// Pause probing while the link is shrinking or TCP is recovering.
+	// Pause probing while the link is shrinking or recovering.
 	if c.stallRounds > 0 || in.caState >= caRecovery {
 		c.cancelProbe()
 	}
@@ -1122,12 +1239,45 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 		return
 	}
 
-	// Detect a competing flow stuffing the router queue.
-	if delayElevated && c.probeRounds >= 3 && c.prevSRTTUs > 0 &&
-		in.rsRTTUs > int32(in.srttUs) &&
-		in.srttUs > max(c.minRTTUs<<1, c.minRTTUs+1500) &&
-		in.srttUs > c.prevSRTTUs+max(c.minRTTUs>>3, 1000) {
-		c.contesting = true
+	// Detect competing neighbor flow stuffing the router queue.
+	if c.probeRounds >= 2 && c.prevSRTTUs > 0 {
+		heavyClimb := delayElevated &&
+			in.rsRTTUs > int32(in.srttUs) &&
+			in.srttUs > max(c.minRTTUs<<1, c.minRTTUs+1500) &&
+			in.srttUs > c.prevSRTTUs+max(c.minRTTUs>>3, 1000)
+
+		externalPush := !delayFlat &&
+			(c.cruiseLock || c.skimActive || c.targetRate <= curBW) &&
+			((in.rsRTTUs > int32(in.srttUs) &&
+				in.srttUs > c.prevSRTTUs+max(c.minRTTUs>>4, 500)) ||
+				(in.srttUs > c.prevSRTTUs && c.roundBWHi > 0 && curBW > 0 &&
+					uint64(c.roundBWHi)*100 < uint64(curBW)*92))
+
+		if heavyClimb || externalPush {
+			c.contesting = true
+			c.cruiseLock = false
+			c.skimActive = false
+			c.skimRounds = 0
+		}
+	}
+
+	// Buffer-full knee cruise lock & passive sentinels (uncontested).
+	if c.cruiseLock && !c.contesting {
+		if curBW > 0 {
+			c.targetRate = curBW
+		}
+		if delayFlat || c.roundBWHi > curBW+max(curBW>>6, 1) {
+			c.cruiseLock = false
+			c.probeStep = 0
+			if delayFlat && in.caState < caCWR {
+				c.runBandwidthProbe(p, in, in.rsLosses == 0, false)
+			}
+			return
+		}
+		if delayElevated && stableHold && c.roundStart {
+			c.runBandwidthProbe(p, in, true, true)
+		}
+		return
 	}
 
 	// Smart steady-pressure hold (only when uncontested).
@@ -1135,16 +1285,31 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 		if curBW > 0 && c.targetRate > curBW {
 			c.targetRate = curBW
 		}
+		c.cruiseLock = true
 		if stableHold && c.roundStart {
 			c.runBandwidthProbe(p, in, true, true)
 		}
 		return
 	}
+
 	if delayFlat && in.caState < caCWR && c.flatLoss != flatLossCooldown &&
 		!c.contesting && !c.hasFlatLoss {
-		c.runBandwidthProbe(p, in, in.rsLosses == 0, false)
+		if !c.skimActive {
+			c.runBandwidthProbe(p, in, in.rsLosses == 0, false)
+		}
 		return
 	}
+
+	// Self-inflicted standing queue below hold_delay_pct without throughput scaling.
+	if !delayFlat && !c.contesting && !c.hasFlatLoss &&
+		in.caState == caOpen && c.probeRounds >= 3 && curBW > 0 &&
+		in.packetsInFlight > bdp+max(bdp/5, 6) &&
+		c.roundBWHi > 0 && c.roundBWHi <= curBW {
+		c.targetRate = curBW
+		c.cruiseLock = true
+		return
+	}
+
 	if in.caState >= caCWR && (!delayFlat || in.caState == caLoss) {
 		return
 	}
@@ -1157,18 +1322,19 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 	var inc uint32
 
 	if c.contesting && !delayFlat {
-		// Contested standing queue: aggressive additive probing (+8 MSS/RTT).
+		// Contested standing queue: aggressive additive probing (+12 MSS/RTT)
+		// with a ~4.7% multiplicative floor on fat pipes.
 		base := c.minRTTUs
 		if base == 0 {
 			base = max(in.srttUs, 1000)
 		}
-		eight := uint64(safeMSS(in.mss)) * bwUsecNum * 8 * uint64(acked) / uint64(base)
-		inc = uint32(eight / uint64(flightRef))
-		num := (uint64(c.targetRate) * 8 * uint64(acked)) >> gainShift
+		twelve := uint64(safeMSS(in.mss)) * bwUsecNum * 12 * uint64(acked) / uint64(base)
+		inc = uint32(twelve / uint64(flightRef))
+		num := (uint64(c.targetRate) * 12 * uint64(acked)) >> gainShift
 		inc = max(inc, uint32(num/uint64(flightRef)))
 	} else {
 		if c.flatLoss == flatLossCooldown || (delayFlat && c.hasFlatLoss) {
-			gainDelta = 6 // policer-friendly micro-probe
+			gainDelta = 6 // policer-friendly micro-probe (~+2.3% per RTT)
 		}
 		num := (uint64(c.targetRate) * uint64(gainDelta) * uint64(acked)) >> gainShift
 		inc = uint32(num / uint64(flightRef))
@@ -1190,14 +1356,14 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 		if base == 0 {
 			base = 10000
 		}
-		room := uint64(safeMSS(in.mss)) * bwUsecNum * 16 / uint64(base)
-		capRate = max(uint64(curBW)*312>>gainShift, uint64(curBW)+room)
+		room := uint64(safeMSS(in.mss)) * bwUsecNum * 24 / uint64(base)
+		capRate = max((uint64(curBW)*346)>>gainShift, uint64(curBW)+room)
 	case !delayFlat:
-		capRate = uint64(curBW) * uint64(p.probeGain) >> gainShift
+		capRate = (uint64(curBW) * uint64(p.probeGain)) >> gainShift
 	case c.isShortRTT() && c.hasFlatLoss:
 		capRate = uint64(curBW) * uint64(shortRTTLossCapPct) / 100
 	default:
-		capRate = max(uint64(curBW)*328>>gainShift, uint64(c.targetRate))
+		capRate = max((uint64(curBW)*328)>>gainShift, uint64(c.targetRate))
 	}
 	c.targetRate = uint32(min(next, capRate, uint64(u32Max)))
 }
@@ -1214,18 +1380,20 @@ func (c *coreState) computeTargetCwnd(in *ackIn) uint32 {
 		mult := uint32(474)
 		switch {
 		case c.contesting && c.isShortRTT():
-			mult = 512
+			mult = 576
 		case c.contesting:
-			mult = 1024
+			mult = 1152
+		case c.cruiseLock || c.skimActive:
+			mult = 294 // ~1.15x base_rtt tight knee cushion
 		case c.isShortRTT():
 			mult = 358
 		}
-		eff = min(in.srttUs, uint32(uint64(base)*uint64(mult)>>gainShift))
+		eff = min(in.srttUs, uint32((uint64(base)*uint64(mult))>>gainShift))
 	}
 	pkts := rateToPkts(rate, eff, in.mss)
 	head := pkts >> 3
 	if c.contesting {
-		head = pkts >> 2
+		head = (pkts * 3) >> 3
 	}
 	head = max(4, head) + c.extraAckedPkts
 	return max(minCwndPackets, bdp, pkts+head)
@@ -1275,14 +1443,23 @@ func (c *coreState) updatePacingRate(p *params, in *ackIn, newCwnd uint32) uint6
 		switch {
 		case c.stallRounds > 0 && !c.isDelayFlat(in.srttUs) && c.roundBWHi > 0:
 			eff = c.roundBWHi
-		case !c.contesting && in.caState == caOpen && c.hasRTT && c.minRTTUs > 0 &&
+		case !c.contesting && !c.probeActive && in.caState == caOpen &&
+			(c.skimActive ||
+				(c.cruiseLock &&
+					(in.srttUs > c.prevSRTTUs || in.rsRTTUs > int32(in.srttUs)) &&
+					in.packetsInFlight > bdp+max(bdp>>2, 4) &&
+					!c.isDelayFlat(in.srttUs))) &&
+			(c.roundBWHi == 0 || uint64(c.roundBWHi) >= (uint64(maxBW)*243)>>8):
+			gain = skimDrainGain
+		case !c.contesting && !c.probeActive && in.caState == caOpen &&
+			c.hasRTT && c.minRTTUs > 0 &&
 			in.srttUs > c.minRTTUs<<1 && in.srttUs-c.minRTTUs > 20000 &&
-			(c.roundBWHi == 0 || uint64(c.roundBWHi) >= uint64(maxBW)*236>>8):
+			(c.roundBWHi == 0 || uint64(c.roundBWHi) >= (uint64(maxBW)*236)>>8):
 			gain = gentleReliefGain
 		case !c.contesting &&
 			(c.probeRounds < 3 || in.srttUs > c.prevSRTTUs || in.rsRTTUs > int32(in.srttUs)) &&
 			in.packetsInFlight > bdp+(bdp>>2)+4 && !c.isDelayFlat(in.srttUs) &&
-			in.caState < caCWR && uint64(c.roundBWHi) >= uint64(maxBW)*243>>8:
+			in.caState < caCWR && uint64(c.roundBWHi) >= (uint64(maxBW)*243)>>8:
 			gain = 218 // drain residual FAST_START queue overshoot
 		}
 		if eff > 0 {
@@ -1329,7 +1506,7 @@ func (c *coreState) updateCwnd(p *params, in *ackIn, now uint32, contracted bool
 		if c.phase == phaseFastStart {
 			target := cwnd + acked
 			if maxBW != 0 {
-				target = uint32(uint64(bdp)*uint64(p.startupGain)>>gainShift) + 4
+				target = uint32((uint64(bdp)*uint64(p.startupGain))>>gainShift) + 4
 			}
 			if cwnd >= target {
 				return cwnd
@@ -1341,6 +1518,14 @@ func (c *coreState) updateCwnd(p *params, in *ackIn, now uint32, contracted bool
 		}
 
 		target := max(in.ssthresh, minCwndPackets)
+		if in.ssthresh >= infiniteSsthresh {
+			baseWin := cwnd
+			if c.savedCwnd >= minCwndPackets {
+				baseWin = c.savedCwnd
+			}
+			congKeep := 100 - min(p.congLossPct, 70)
+			target = max(minCwndPackets, uint32(uint64(baseWin)*uint64(congKeep)/100))
+		}
 		queuedOrShrunk := contracted || c.isAckQueued(in)
 		switch {
 		case contracted:
@@ -1392,7 +1577,7 @@ func (c *coreState) updateCwnd(p *params, in *ackIn, now uint32, contracted bool
 			if c.isShortRTT() && (bdp >= 32 || !c.isDelayFlat(in.srttUs)) {
 				gain = min(gain, 512)
 			}
-			target = uint32(uint64(bdp)*uint64(gain)>>gainShift) + 4
+			target = uint32((uint64(bdp)*uint64(gain))>>gainShift) + 4
 		}
 		if cwnd < target {
 			cwnd = min(cwnd+acked, target)
@@ -1400,16 +1585,21 @@ func (c *coreState) updateCwnd(p *params, in *ackIn, now uint32, contracted bool
 		return cwnd
 	}
 
-	// ACTIVE_PROBE: track target_rate's flight plus ACK aggregation headroom.
+	// ACTIVE_PROBE: track targetRate's flight plus ACK aggregation headroom,
+	// and self-heal to BDP if a tail-loss RTO reset cwnd on an unqueued pipe.
 	target := c.computeTargetCwnd(in)
 	if acked > 0 && maxBW > 0 && c.stallRounds == 0 && c.isDelayFlat(in.srttUs) && cwnd < bdp {
 		cwnd = max(minCwndPackets, bdp)
 	}
 	if acked > 0 && (in.isCwndLimited ||
 		(!in.isAppLimited && !in.isRwndLimited && in.packetsInFlight >= cwnd>>1)) {
+		trimMargin := max(bdp>>1, 8)
+		if c.cruiseLock || c.skimActive {
+			trimMargin = max(bdp>>3, 4)
+		}
 		if cwnd < target {
 			cwnd = min(cwnd+acked, target)
-		} else if cwnd > target+max(bdp>>1, 8) {
+		} else if cwnd > target+trimMargin {
 			cwnd -= min(acked, cwnd-target)
 		}
 	} else if in.isRwndLimited && cwnd > target {
@@ -1425,7 +1615,7 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 		c.nextRTTDelivered = in.delivered
 	}
 	if c.flatLoss != flatLossIdle && in.caState != caCWR &&
-		(c.isAckQueued(in) || (c.flatLoss == flatLossCooldown && int32(now-c.doneMs) >= 0)) {
+		(c.isAckQueued(in) || (c.flatLoss == flatLossCooldown && int32(now-c.flatLossUntilMs) >= 0)) {
 		c.clearFlatLossTrial()
 	}
 
@@ -1479,7 +1669,7 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 }
 
 // ssthresh is called on entry to a loss/CWR episode. queued forces the
-// congestion to be treated as queue-backed (e.g. ECN-CE marks).
+// congestion to be treated as queue-backed (e.g. ECN-CE marks or elevated latest RTT).
 func (c *coreState) ssthresh(p *params, cwnd, mss, srttUs uint32, queued bool) uint32 {
 	bdp := c.bdpPkts(mss)
 	maxBW := c.maxBW.get()
@@ -1520,8 +1710,8 @@ func (c *coreState) ssthresh(p *params, cwnd, mss, srttUs uint32, queued bool) u
 		}
 		c.probeStep = 0
 		if delayFlat && c.phase == phaseActiveProbe {
-			c.fastBaseBW = cur           // pre_dip_rate
-			c.safeRate = c.roundLossBp() // flat_loss_baseline
+			c.preDipRate = cur
+			c.flatLossBaseline = c.roundLossBp()
 			c.plateauRounds = 0
 			c.targetRate = uint32(max(uint64(1), uint64(cur)*uint64(flatKeep)/100))
 			c.flatLoss = flatLossSkipPartial
@@ -1544,7 +1734,16 @@ func (c *coreState) ssthresh(p *params, cwnd, mss, srttUs uint32, queued bool) u
 	if delayFlat {
 		return max(minCwndPackets, cwnd)
 	}
-	return max(minCwndPackets, uint32(uint64(cwnd)*uint64(congKeep)/100))
+
+	// Avoid double cwnd cut when transitioning from an already-cut CWR episode
+	// into Recovery within the same congestion window.
+	baseCwnd := cwnd
+	if c.episodeCut && c.caStatePrev >= caCWR && c.savedCwnd > cwnd {
+		baseCwnd = c.savedCwnd
+	}
+	c.cruiseLock = false
+	c.skimActive = false
+	return max(minCwndPackets, uint32(uint64(baseCwnd)*uint64(congKeep)/100))
 }
 
 func (c *coreState) onStateChange(state caState, cwnd uint32) {
@@ -1599,10 +1798,18 @@ func (c *coreState) onTxStart(p *params, isAppLimited bool, maxPacingRate, curre
 func (c *coreState) undoCwnd(cwnd, priorCwnd uint32) uint32 {
 	c.cancelProbe()
 	if c.recoveringDip {
-		c.targetRate = max(c.targetRate, c.fastBaseBW)
+		c.targetRate = max(c.targetRate, c.preDipRate)
 		c.clearFlatLossTrial()
 	} else if bw := c.maxBW.get(); bw > c.targetRate {
 		c.targetRate = bw
 	}
-	return max(cwnd, priorCwnd, c.savedCwnd)
+	// Only trust savedCwnd up to 2x priorCwnd when priorCwnd is valid,
+	// preventing stale ancient savedCwnd resurrection.
+	restored := max(cwnd, priorCwnd)
+	if c.savedCwnd > restored {
+		if priorCwnd == 0 || c.savedCwnd <= priorCwnd<<1 {
+			restored = c.savedCwnd
+		}
+	}
+	return restored
 }

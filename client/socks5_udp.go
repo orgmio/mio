@@ -14,7 +14,10 @@ import (
 	"github.com/things-go/go-socks5/statute"
 )
 
-const socksUDPHeaderSize = 3
+const (
+	socksUDPHeaderSize  = 3
+	socksUDPIdleTimeout = 5 * time.Second
+)
 
 func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, request *socks5.Request) error {
 	local, localOK := request.LocalAddr.(*net.TCPAddr)
@@ -53,12 +56,15 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 	if err := socks5.SendReply(writer, statute.RepSuccess, relay.LocalAddr()); err != nil {
 		return err
 	}
+	relay.SetReadDeadline(time.Now().Add(socksUDPIdleTimeout))
+
 	var client atomic.Pointer[netip.AddrPort]
+	var forwardErr error
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
 		defer cancel()
-		forwardSOCKSDatagrams(relay, tunnel, peer.AddrPort().Addr().Unmap(), request.RawDestAddr.Port, &client)
+		forwardErr = forwardSOCKSDatagrams(relay, tunnel, peer.AddrPort().Addr().Unmap(), request.RawDestAddr.Port, &client)
 	}()
 
 	reply := make([]byte, socksUDPHeaderSize+protocol.MaxDatagramSize)
@@ -68,6 +74,9 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 		if err != nil {
 			cancel()
 			<-sent
+			if forwardErr != nil {
+				return forwardErr
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
@@ -77,18 +86,23 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 			continue
 		}
 		if addr := client.Load(); addr != nil {
-			relay.WriteToUDPAddrPort(reply[:socksUDPHeaderSize+len(datagram)], *addr)
+			if _, err := relay.WriteToUDPAddrPort(reply[:socksUDPHeaderSize+len(datagram)], *addr); err == nil {
+				relay.SetReadDeadline(time.Now().Add(socksUDPIdleTimeout))
+			}
 		}
 	}
 }
 
-func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, peer netip.Addr, port int, client *atomic.Pointer[netip.AddrPort]) {
+func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, peer netip.Addr, port int, client *atomic.Pointer[netip.AddrPort]) error {
 	// 多预留 1 个字节，用于识别超长或被截断的数据报。
 	packet := make([]byte, socksUDPHeaderSize+protocol.MaxDatagramSize+1)
 	for {
 		n, addr, err := relay.ReadFromUDPAddrPort(packet)
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
 		}
 		if addr.Addr().Unmap() != peer || (port != 0 && int(addr.Port()) != port) {
 			continue
@@ -106,8 +120,12 @@ func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, peer netip.Addr,
 		if client.Load() == nil {
 			client.Store(&addr)
 		}
-		if err := protocol.WriteDatagram(tunnel, datagram); err != nil {
-			return
+		relay.SetReadDeadline(time.Now().Add(socksUDPIdleTimeout))
+		tunnel.SetWriteDeadline(time.Now().Add(socksUDPIdleTimeout))
+		err = protocol.WriteDatagram(tunnel, datagram)
+		tunnel.SetWriteDeadline(time.Time{})
+		if err != nil {
+			return err
 		}
 	}
 }

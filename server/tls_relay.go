@@ -19,7 +19,23 @@ const (
 
 	preAuthHandshakeTimeout = 15 * time.Second
 	preAuthIdleTimeout      = 60 * time.Second
+	relayPassthroughIdle    = 2 * time.Minute
 )
+
+// activityConn 在未认证阶段读到数据时刷新双向空闲时间戳；认证接管后直接透传，零额外开销。
+type activityConn struct {
+	net.Conn
+	lastActive *atomic.Int64
+	claimed    *atomic.Bool
+}
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && !c.claimed.Load() {
+		c.lastActive.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
 
 // closeWrite 只关闭 conn 的发送方向，把对端的 FIN 传递过去；conn 不支持半关闭时整个关闭。
 func closeWrite(conn net.Conn) {
@@ -32,11 +48,38 @@ func closeWrite(conn net.Conn) {
 
 // relay 在客户端与真站之间转发 TLS 记录，直到客户端发来合法的认证记录，之后返回加密会话。
 func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
-	clientReader := bufio.NewReaderSize(client, 64<<10)
+	var lastActive atomic.Int64
+	var connectionClaimed atomic.Bool
+	lastActive.Store(time.Now().UnixNano())
+	trackedClient := &activityConn{Conn: client, lastActive: &lastActive, claimed: &connectionClaimed}
+	trackedDest := &activityConn{Conn: dest, lastActive: &lastActive, claimed: &connectionClaimed}
+
+	relayDone := make(chan struct{})
+	defer close(relayDone)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-relayDone:
+				return
+			case now := <-ticker.C:
+				if connectionClaimed.Load() {
+					return
+				}
+				if now.Sub(time.Unix(0, lastActive.Load())) > relayPassthroughIdle {
+					client.Close()
+					dest.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	clientReader := bufio.NewReaderSize(trackedClient, 64<<10)
 	var serverRandom atomic.Pointer[[]byte]
 	var clientRandom, clientKeyShare []byte // 仅在客户端方向的转发协程中读写
 	var shared []byte
-	var connectionClaimed atomic.Bool
 
 	client.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
 	dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
@@ -44,7 +87,7 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 	camouflageStopped := make(chan struct{})
 	go func() {
 		defer close(camouflageStopped)
-		err := tlsrecord.CopyRecords(client, bufio.NewReaderSize(dest, 32<<10), func(header, body []byte) tlsrecord.Action {
+		err := tlsrecord.CopyRecords(client, bufio.NewReaderSize(trackedDest, 32<<10), func(header, body []byte) tlsrecord.Action {
 			switch {
 			// 遇到 HelloRetryRequest 时会有两条 ServerHello，以最后一条为准；跳过 HRR 自身（random 固定为 SHA-256("HelloRetryRequest")）。
 			case header[0] == tlsrecord.TypeHandshake && len(body) >= 38 && body[0] == tlsrecord.HandshakeServerHello:
@@ -54,7 +97,7 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 				}
 				dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
 			case header[0] == tlsrecord.TypeAppData:
-				// Application Data 只会出现在 ServerHello 之后，后面的内容不必再解析。
+				// Application Data 只会出现在 ServerHello 之后，后面的内容不必再解析；空闲回收交由双向活跃看门狗接管。
 				dest.SetReadDeadline(time.Time{})
 				return tlsrecord.Passthrough
 			default:

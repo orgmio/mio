@@ -18,6 +18,11 @@ import (
 	"github.com/orgmio/mio/protocol/quicauth"
 )
 
+const (
+	quicHandshakeIdleTimeout = 8 * time.Second
+	maxUnauthQUICConns       = 256
+)
+
 // startQUIC 在与 TCP 相同的端口上监听 UDP：带有效标记的流量由 quic-go 处理，其余转发给真站。
 // 监听成功后返回接受连接的循环，由调用方运行，直到 ctx 结束。
 func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
@@ -44,6 +49,7 @@ func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
 		NextProtos:   []string{"h3"},
 		MinVersion:   tls.VersionTLS13,
 	}, &quic.Config{
+		HandshakeIdleTimeout:           quicHandshakeIdleTimeout,
 		MaxIdleTimeout:                 60 * time.Second,
 		InitialStreamReceiveWindow:     8 << 20,
 		MaxStreamReceiveWindow:         32 << 20,
@@ -77,6 +83,7 @@ func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
 		cancel()
 		<-done
 	}
+	unauthQUIC := newUnauthTracker(maxUnauthQUICConns)
 	return func() error {
 		var clients sync.WaitGroup
 		defer clients.Wait()
@@ -89,22 +96,26 @@ func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
 				}
 				return err
 			}
-			clients.Go(func() { s.handleQUIC(ctx, conn) })
+			release := unauthQUIC.track(func() { conn.CloseWithError(0, "") })
+			clients.Go(func() { s.handleQUIC(ctx, conn, release) })
 		}
 	}, nil
 }
 
-func (s *Server) handleQUIC(ctx context.Context, conn *quic.Conn) {
+func (s *Server) handleQUIC(ctx context.Context, conn *quic.Conn, releaseAuth func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	var streams sync.WaitGroup
 	defer streams.Wait()
 	defer cancel()
 	defer conn.CloseWithError(0, "")
+	defer releaseAuth()
+
 	congestion.UseCubo(conn)
 	if err := s.authQUIC(ctx, conn); err != nil {
 		slog.Debug("inbound/mio: quic auth from "+conn.RemoteAddr().String(), "err", err)
 		return
 	}
+	releaseAuth()
 	for {
 		stream, err := conn.AcceptStream(ctx)
 		if err != nil {

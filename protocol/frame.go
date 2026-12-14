@@ -233,6 +233,10 @@ func (s *Session) readFrame(skipForeign bool) (typ byte, id uint32, payload []by
 		if !tlsrecord.ValidHeader(header) {
 			return 0, 0, nil, errors.New("invalid record header")
 		}
+		isAppDataV12 := header[0] == tlsrecord.TypeAppData && header[1] == 0x03 && header[2] == 0x03
+		if !isAppDataV12 && !skipForeign {
+			return 0, 0, nil, errors.New("invalid record header")
+		}
 		length := int(binary.BigEndian.Uint16(header[3:]))
 		if cap(s.readBuf) < length {
 			s.readBuf = make([]byte, tlsrecord.MaxBody)
@@ -240,6 +244,9 @@ func (s *Session) readFrame(skipForeign bool) (typ byte, id uint32, payload []by
 		body := s.readBuf[:length]
 		if _, err := io.ReadFull(s.reader, body); err != nil {
 			return 0, 0, nil, err
+		}
+		if !isAppDataV12 {
+			continue
 		}
 		plain, err := s.recv.Open(body[:0], seqNonce(&s.recvNonce, s.recvSeq), body, header)
 		if err != nil {

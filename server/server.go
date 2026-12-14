@@ -18,15 +18,64 @@ import (
 )
 
 const (
-	dialTimeout    = 5 * time.Second
-	requestTimeout = 10 * time.Second
+	dialTimeout     = 5 * time.Second
+	requestTimeout  = 10 * time.Second
+	maxUnauthRelays = 512
 )
+
+type unauthTracker struct {
+	mu      sync.Mutex
+	limit   int
+	nextSeq uint64
+	active  map[uint64]func()
+}
+
+func newUnauthTracker(limit int) *unauthTracker {
+	return &unauthTracker{
+		limit:  limit,
+		active: make(map[uint64]func()),
+	}
+}
+
+// track 登记一条未认证连接；若达到上限则淘汰最早的一条未认证连接，避免拒绝新连接产生探测特征或阻塞合法握手。
+func (t *unauthTracker) track(abort func()) func() {
+	var evict func()
+	t.mu.Lock()
+	if len(t.active) >= t.limit {
+		var oldest uint64
+		first := true
+		for id := range t.active {
+			if first || id < oldest {
+				oldest = id
+				first = false
+			}
+		}
+		if !first {
+			evict = t.active[oldest]
+			delete(t.active, oldest)
+		}
+	}
+	t.nextSeq++
+	id := t.nextSeq
+	t.active[id] = abort
+	t.mu.Unlock()
+
+	if evict != nil {
+		evict()
+	}
+	return sync.OnceFunc(func() {
+		t.mu.Lock()
+		delete(t.active, id)
+		t.mu.Unlock()
+	})
+}
 
 // Server 把所有连接当作普通访问转发给真站，只有握手后发来正确认证记录的客户端才会被接管并代理。
 type Server struct {
 	cfg         config.Inbound
 	key         *ecdh.PrivateKey
 	dialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	unauthTCP   *unauthTracker
 
 	listener  net.Listener
 	closeQUIC func()
@@ -47,7 +96,11 @@ func New(cfg config.Inbound) (*Server, error) {
 	if cfg.DestPort == 0 {
 		cfg.DestPort = cfg.ListenPort
 	}
-	return &Server{cfg: cfg, key: key}, nil
+	return &Server{
+		cfg:       cfg,
+		key:       key,
+		unauthTCP: newUnauthTracker(maxUnauthRelays),
+	}, nil
 }
 
 // Run 开始监听并处理连接，直到 ctx 结束。等同于先 Start 再 Serve。
@@ -135,6 +188,9 @@ func (s *Server) Serve(ctx context.Context) error {
 
 func (s *Server) serve(ctx context.Context, client net.Conn) {
 	defer client.Close()
+	releaseRelay := s.unauthTCP.track(func() { client.Close() })
+	defer releaseRelay()
+
 	destAddress := net.JoinHostPort(s.cfg.Dest, strconv.Itoa(s.cfg.DestPort))
 	dialer := net.Dialer{Timeout: dialTimeout}
 	dest, err := dialer.DialContext(ctx, "tcp", destAddress)
@@ -149,6 +205,7 @@ func (s *Server) serve(ctx context.Context, client net.Conn) {
 	})
 	session, ok := s.relay(client, dest)
 	stopRelay()
+	releaseRelay()
 	if !ok {
 		slog.Debug("inbound/mio: connection from " + client.RemoteAddr().String() + " ended without authentication")
 		return

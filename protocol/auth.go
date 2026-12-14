@@ -120,7 +120,7 @@ func readShare(reader *bufio.Reader, shared, clientRandom, serverRandom []byte) 
 	if _, err := io.ReadFull(reader, header); err != nil {
 		return nil, err
 	}
-	if !tlsrecord.ValidHeader(header) || header[0] != tlsrecord.TypeAppData {
+	if !tlsrecord.ValidHeader(header) || header[0] != tlsrecord.TypeAppData || header[1] != 0x03 || header[2] != 0x03 {
 		return nil, errors.New("invalid share record header")
 	}
 	body := make([]byte, binary.BigEndian.Uint16(header[3:]))
