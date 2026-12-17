@@ -201,5 +201,6 @@ func (c *coreState) undoCwnd(cwnd, priorCwnd uint32) uint32 {
 func (c *coreState) canProbeLoss(in *ackIn) bool {
 	return c.phase == phaseActiveProbe && in.caState == caRecovery && !in.ecnInRecovery &&
 		c.hasRTT && in.rsRTTUs > 0 && in.ackedSacked > 0 && !in.isAppLimited &&
-		c.stallRounds == 0 && !c.isAckQueued(in) && c.maxBW.get() > 0
+		!in.isRwndLimited && c.stallRounds == 0 && !c.isAckQueued(in) &&
+		!c.isShortRTT() && c.flatLoss < flatLossPlateau && c.maxBW.get() > 0
 }

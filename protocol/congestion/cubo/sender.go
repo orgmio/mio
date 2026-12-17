@@ -13,7 +13,7 @@ const (
 	initialCwndPackets = 32
 	minCwndPackets     = 4
 	defaultInitRTTUs   = 100_000 // 尚未获得实测 RTT 前按 100ms 估算初始发送节奏
-	Version            = "v0.2.4"
+	Version            = "v0.2.5"
 )
 
 // Sender 实现 quic-go 的 CongestionControlEx 接口，在用户态 QUIC 连接上驱动 cubo 状态机。

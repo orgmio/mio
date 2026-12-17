@@ -15,7 +15,7 @@ func (c *coreState) recheckPlateau(in *ackIn) {
 	now := nowMs(in.nowUs)
 	expired := int32(now-c.flatLossUntilMs) >= 0
 
-	if in.caState == caCWR || in.rsRTTUs <= 0 {
+	if in.caState == caCWR || in.ecnInRecovery || in.rsRTTUs <= 0 {
 		return
 	}
 	if !in.isAppLimited && rate > 0 && uint64(rate)*100 < uint64(c.plateauRate)*97 {
@@ -23,8 +23,12 @@ func (c *coreState) recheckPlateau(in *ackIn) {
 		c.clearFlatLossTrial()
 		return
 	}
-	// Even the 1% headroom can reveal that a hard policer has opened up.
-	if !in.isAppLimited && c.roundLosses == 0 && uint64(rate)*200 >= uint64(c.plateauRate)*201 {
+	// On lossy WANs a full round may never be loss-free. Check the
+	// completed round before applying the re-probe timeout.
+	unlimited := !in.isAppLimited && !in.isRwndLimited
+	cleanGain := c.roundLosses == 0 && uint64(rate)*200 >= uint64(c.plateauRate)*201
+	wanGain := !c.isShortRTT() && !c.isAckQueued(in) && uint64(rate)*100 >= uint64(c.plateauRate)*103
+	if unlimited && (cleanGain || wanGain) {
 		c.targetRate = rate
 		c.clearFlatLossTrial()
 		c.hasFlatLoss = false
@@ -38,8 +42,12 @@ func (c *coreState) recheckPlateau(in *ackIn) {
 			}
 			c.holdPlateau(now)
 		}
-	} else if expired && !in.isAppLimited && in.caState != caLoss {
-		c.targetRate = c.calcPlateauPacingRate(103)
+	} else if expired && unlimited && in.caState != caLoss && !c.isAckQueued(in) {
+		pct := uint32(108)
+		if c.isShortRTT() {
+			pct = 103
+		}
+		c.targetRate = c.calcPlateauPacingRate(pct)
 		c.flatLoss = flatLossReprobe
 		c.flatLossUntilMs = deadlineMs(now, 2*max(in.srttUs/1000, 1))
 	}

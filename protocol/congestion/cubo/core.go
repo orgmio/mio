@@ -1,7 +1,6 @@
-// Package cubo adapts libcubo v0.2.4 (0206ff5) to QUIC.
+// Package cubo adapts libcubo v0.2.5 (92abc48) to QUIC.
 // Rates use 64 bytes/s units and gains use Q8 fixed point.
-// Unlike upstream state 7, loss probing retains the computed window and
-// stops when delay rises, ECN arrives or the recovery episode ends.
+// QUIC also suppresses recovery probes after ECN in the same window.
 package cubo
 
 type caState uint8
@@ -184,7 +183,6 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 	out.cwnd = cwnd
 	out.pacingRate = c.updatePacingRate(p, in, cwnd)
 	if !contracted && c.canProbeLoss(in) {
-		c.cruiseLock, c.skimActive = false, false
 		best := c.maxBW.get()
 		gain := min(p.probeGain, gainUnit+gainUnit/8)
 		out.pacingRate = max(out.pacingRate, bwToRateBps(best, gain, in.maxPacingRate))
