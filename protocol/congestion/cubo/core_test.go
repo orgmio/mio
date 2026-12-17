@@ -156,12 +156,124 @@ func TestLossOnlyEventUpdatesWindowAndPacing(t *testing.T) {
 	s.fallbackSRTTUs = 40_000
 
 	now := monotime.Now()
-	s.OnPacketSent(now, s.GetCongestionWindow()-mss, 10, mss, true)
+	s.OnPacketSent(now, s.GetCongestionWindow(), 10, mss, true)
 	s.OnCongestionEventEx(s.GetCongestionWindow(), now.Add(50*time.Millisecond), nil,
 		[]congestion.LostPacketInfo{{PacketNumber: 10, BytesLost: mss}})
 
-	if !s.InRecovery() || s.cwnd != 28 || s.core.targetRate != 9_000 {
-		t.Fatalf("loss without an ACK should enter recovery and back off, got window %d target %d", s.cwnd, s.core.targetRate)
+	if s.cwnd != 31 || s.core.targetRate != 9_800 {
+		t.Fatalf("first loss should dip 2%% and start 3s observation, got window %d target %d", s.cwnd, s.core.targetRate)
+	}
+	if s.sampler.queue.presentCnt != 0 {
+		t.Fatalf("lost packet must be cleaned from sampler queue, remaining %d", s.sampler.queue.presentCnt)
+	}
+
+	// Loss after 3s observation window switches connection to ignoreLoss + max cwnd.
+	later := now.Add(3100 * time.Millisecond)
+	s.OnPacketSent(later, mss, 11, mss, true)
+	s.OnCongestionEventEx(mss, later.Add(50*time.Millisecond), nil,
+		[]congestion.LostPacketInfo{{PacketNumber: 11, BytesLost: mss}})
+	if !s.ignoreLoss || s.cwnd != s.cwndClamp {
+		t.Fatalf("loss after 3s should enter ignoreLoss with cwndClamp, got ignoreLoss=%v cwnd=%d", s.ignoreLoss, s.cwnd)
+	}
+}
+
+func TestSenderNeverLocksAt56MbpsAfter130MbpsLoss(t *testing.T) {
+	const (
+		mss        = 1250
+		rtt        = 50 * time.Millisecond
+		capMbps    = 310
+		capBps     = capMbps * 125_000
+		dip56Bps   = 56 * 125_000
+		peak130Bps = 130 * 125_000
+	)
+	s := NewSender(mss)
+	now := monotime.Now()
+	var nextPN congestion.PacketNumber
+	type inflightPkt struct {
+		pn      congestion.PacketNumber
+		deliver monotime.Time
+		lost    bool
+	}
+	var pipe []inflightPkt
+	var inFlight congestion.ByteCount
+	var freeAt monotime.Time
+
+	var finalBytes uint64
+	measureStart := now.Add(5 * time.Second)
+	simEnd := now.Add(7 * time.Second)
+
+	for step := 0; now.Before(simEnd); step++ {
+		now = now.Add(time.Millisecond)
+		elapsed := now.Sub(measureStart.Add(-5 * time.Second))
+
+		// Simulate upstream proxy feed dip to 56 Mbps between 0.6s and 0.9s right after 130 Mbps loss.
+		linkCap := uint64(capBps)
+		if elapsed >= 400*time.Millisecond && elapsed < 600*time.Millisecond {
+			linkCap = peak130Bps
+		} else if elapsed >= 600*time.Millisecond && elapsed < 900*time.Millisecond {
+			linkCap = dip56Bps
+		}
+
+		// Deliver ACKs/losses that arrived by `now` (with 12ms QUIC ack-delay jitter every other batch).
+		var acked []congestion.AckedPacketInfo
+		var lost []congestion.LostPacketInfo
+		remaining := pipe[:0]
+		prior := inFlight
+		for _, p := range pipe {
+			if !p.deliver.After(now) {
+				inFlight -= mss
+				if p.lost {
+					lost = append(lost, congestion.LostPacketInfo{PacketNumber: p.pn, BytesLost: mss})
+				} else {
+					acked = append(acked, congestion.AckedPacketInfo{PacketNumber: p.pn, BytesAcked: mss, ReceivedTime: now})
+					if !now.Before(measureStart) {
+						finalBytes += mss
+					}
+				}
+			} else {
+				remaining = append(remaining, p)
+			}
+		}
+		pipe = remaining
+		if len(acked) > 0 || len(lost) > 0 {
+			s.OnCongestionEventEx(prior, now, acked, lost)
+		}
+
+		// Send as many packets as CanSend + HasPacingBudget allow.
+		for s.CanSend(inFlight) && s.HasPacingBudget(now) {
+			pn := nextPN
+			nextPN++
+			inFlight += mss
+			// quic-go passes bytesInFlight AFTER adding packet size.
+			s.OnPacketSent(now, inFlight, pn, mss, true)
+
+			drop := false
+			if elapsed >= 580*time.Millisecond && pn%50 == 0 {
+				// Persistent 2% random WAN packet loss across the 3s observation window and beyond.
+				drop = true
+			}
+
+			txDur := time.Duration(uint64(mss) * uint64(time.Second) / linkCap)
+			if freeAt.Before(now) {
+				freeAt = now
+			}
+			freeAt = freeAt.Add(txDur)
+			jitter := time.Duration(0)
+			if pn%8 == 0 {
+				jitter = 12 * time.Millisecond
+			}
+			pipe = append(pipe, inflightPkt{pn: pn, deliver: freeAt.Add(rtt + jitter), lost: drop})
+		}
+	}
+
+	gotMbps := float64(finalBytes) / 2.0 / 125_000.0
+	t.Logf("recovered throughput after 130->56Mbps loss dip: %.1f Mbps (ignoreLoss=%v, maxBW=%.1f Mbps, pacing=%.1f Mbps)",
+		gotMbps, s.ignoreLoss, float64(s.core.bwBps())/125_000.0, float64(s.pacingRate)/125_000.0)
+	if !s.ignoreLoss {
+		t.Fatal("persistent loss beyond 3s observation should activate ignoreLoss")
+	}
+	if gotMbps < 270 {
+		t.Fatalf("throughput stayed depressed at %.1f Mbps instead of saturating 310 Mbps", gotMbps)
 	}
 }
 

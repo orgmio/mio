@@ -707,9 +707,8 @@ func (c *coreState) onActiveProbeRound(p *params, in *ackIn, mss uint32, curBW *
 		return false
 	}
 	bdp34 := (c.bdpPkts(mss) * 3) >> 2
-	half := max(bdp34>>1, 4)
 	pipeLoaded := in.cwnd >= bdp34 &&
-		(c.roundDelivered >= half || in.packetsInFlight >= half || c.roundLosses > 0) &&
+		(in.isCwndLimited || in.packetsInFlight >= bdp34 || c.roundLosses > 0) &&
 		(!c.isShortRTT() || c.roundLosses > 0)
 	if !pipeLoaded || c.roundBWHi >= (*curBW*3)>>2 {
 		c.stallRounds = 0
@@ -809,9 +808,10 @@ func (c *coreState) updateMeasurements(p *params, in *ackIn) bool {
 	if !in.isAppLimited || sample >= curBW {
 		prev := curBW
 		newMax := c.maxBW.runningMax(bwWinRounds, c.roundCnt, sample)
-		// Keep the legacy recovery path for lossy and contested flows.
+		// Keep the legacy recovery path for lossy and contested flows, and
+		// adopt proven lossless unqueued delivery gains immediately.
 		if c.phase == phaseActiveProbe && !c.probeActive && c.flatLoss == flatLossIdle &&
-			(c.targetRate == 0 || c.contesting || c.hasFlatLoss) &&
+			(c.targetRate == 0 || c.contesting || c.hasFlatLoss || (newMax > prev && !c.isAckQueued(in) && in.rsLosses == 0)) &&
 			newMax > c.targetRate && in.caState < caCWR {
 			c.targetRate = newMax
 			if newMax > prev && c.isDelayFlat(in.srttUs) && c.cleanRounds < 15 {
@@ -1274,7 +1274,11 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 			}
 			return
 		}
-		if delayElevated && stableHold && c.roundStart {
+		if (delayElevated || c.cleanRounds >= 10) && stableHold && c.roundStart {
+			c.runBandwidthProbe(p, in, true, true)
+		} else if c.cleanRounds >= 12 && c.roundStart && in.rsLosses == 0 {
+			c.cruiseLock = false
+			c.probeStep = 0
 			c.runBandwidthProbe(p, in, true, true)
 		}
 		return
