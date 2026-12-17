@@ -196,6 +196,14 @@ func (c *coreState) updateCwnd(p *params, in *ackIn, now uint32, contracted bool
 			}
 			target = uint32((uint64(bdp)*uint64(gain))>>gainShift) + 4
 		}
+		// Grow up to 1.5 packets per ACKed packet while the pipe is busy
+		// and delay stays flat. Keep the measured BDP target as the ceiling.
+		if c.hasRTT && !c.isShortRTT() && maxBW > 0 && in.caState == caOpen &&
+			!in.isAppLimited && in.packetsInFlight >= cwnd/2 &&
+			in.rsRTTUs > 0 && !c.isAckQueued(in) &&
+			c.roundLosses == 0 && in.rsLosses == 0 && c.stallRounds == 0 {
+			acked += acked / 2
+		}
 		if cwnd < target {
 			cwnd = min(cwnd+acked, target)
 		}

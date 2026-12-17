@@ -305,3 +305,32 @@ func TestECNFastStartExitUndoAndUptimeWraparound(t *testing.T) {
 		t.Fatal("expected probeActive=true despite >25-day uptime timestamp wraparound")
 	}
 }
+
+func TestStartupWindowGrowth(t *testing.T) {
+	c, p, in := newTestCore(50000)
+	c.hasRTT = true
+	c.minRTTUs = 50000
+	c.maxBW.reset(0, 12000)
+	in.delivered = 64
+	in.ackedSacked = 4
+	in.packetsInFlight = 24
+	for _, tc := range []struct {
+		name   string
+		change func(*ackIn)
+		want   uint32
+	}{
+		{"busy", func(*ackIn) {}, 38},
+		{"queued", func(a *ackIn) { a.rsRTTUs = 90000 }, 36},
+		{"loss", func(a *ackIn) { a.rsLosses = 1 }, 36},
+		{"app limited", func(a *ackIn) { a.isAppLimited = true }, 36},
+		{"idle", func(a *ackIn) { a.packetsInFlight = 1 }, 36},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sample := in
+			tc.change(&sample)
+			if got := c.updateCwnd(&p, &sample, 1000, false); got != tc.want {
+				t.Fatalf("cwnd=%d want %d", got, tc.want)
+			}
+		})
+	}
+}
