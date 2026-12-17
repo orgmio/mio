@@ -2,16 +2,12 @@ package client
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/hmac"
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -25,16 +21,6 @@ const (
 	quicDialTimeout = 15 * time.Second
 	replyTimeout    = 15 * time.Second
 )
-
-// quicSession 是到服务端的一条长连接，每个代理连接占用其上的一个 stream。
-type quicSession struct {
-	conn      *quic.Conn
-	transport *quic.Transport
-	udp       *net.UDPConn
-	mux       *protocol.DatagramMux
-	closeOnce sync.Once
-	early     earlySupport
-}
 
 // 保留标准 TLS exporter 供 MIO 认证；传输参数使用 Brave 首连样本中的数值。
 func quicClientConfig() *quic.Config {
@@ -152,90 +138,4 @@ func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr) (*q
 	context.AfterFunc(conn.Context(), session.Close)
 	slog.InfoContext(ctx, "outbound/mio: QUIC mio session ready", "peer", addr.String())
 	return session, nil
-}
-
-// authenticate 在首条流 上交换绑定 TLS 导出密钥的 HMAC，服务端证明持有私钥，客户端证明知道公钥。
-func (s *quicSession) authenticate(parent context.Context, server *ecdh.PublicKey) error {
-	state := s.conn.ConnectionState()
-	exporter, err := state.TLS.ExportKeyingMaterial(quicauth.ExporterLabel, nil, 32)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(parent, quicauth.Timeout)
-	defer cancel()
-	stream, err := s.conn.OpenStreamSync(ctx)
-	if err != nil {
-		return err
-	}
-	defer stream.CancelRead(0)
-	deadline, _ := ctx.Deadline()
-	stream.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() {
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-	})
-	defer stop()
-
-	message, expected, err := quicauth.ClientAuth(server, exporter)
-	if err != nil {
-		return err
-	}
-	if _, err := stream.Write(message); err != nil {
-		return err
-	}
-	reply := make([]byte, quicauth.ServerMessageSize)
-	if _, err := io.ReadFull(stream, reply); err != nil {
-		return err
-	}
-	if !hmac.Equal(reply, expected) {
-		return fmt.Errorf("server proof mismatch")
-	}
-	// 服务端读完就会 STOP_SENDING，此时 Close 可能报已取消，认证本身已经成功。
-	stream.Close()
-	return nil
-}
-
-func (s *quicSession) dialStream(ctx context.Context, request protocol.StreamRequest) (net.Conn, error) {
-	stream, err := s.conn.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.requestOnStream(ctx, stream, request, false)
-}
-
-func (s *quicSession) requestOnStream(ctx context.Context, stream *quic.Stream, request protocol.StreamRequest, early bool) (net.Conn, error) {
-	conn := protocol.NewStreamConn(stream, func() { stream.CancelRead(0) }, s.conn.LocalAddr(), s.conn.RemoteAddr())
-	stop := context.AfterFunc(ctx, func() {
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-	})
-	defer stop()
-	deadline := time.Now().Add(replyTimeout)
-	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
-		deadline = limit
-	}
-	conn.SetDeadline(deadline)
-	err := request.Write(conn)
-	if err == nil && !early {
-		err = protocol.ReadReply(conn)
-	}
-	if !stop() || ctx.Err() != nil {
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	conn.SetDeadline(time.Time{})
-	return conn, nil
-}
-
-func (s *quicSession) Close() {
-	s.closeOnce.Do(func() {
-		s.conn.CloseWithError(0, "")
-		s.transport.Close()
-		s.udp.Close()
-	})
 }

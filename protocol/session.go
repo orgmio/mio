@@ -7,7 +7,6 @@ package protocol
 import (
 	"bufio"
 	"crypto/cipher"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -110,36 +109,6 @@ func (s *Session) start() {
 	go s.readLoop()
 }
 
-// Open 打开一条新的流，只有客户端可以调用。流在第一次 Write 时才取得编号，对端也是在那时才知道它。
-func (s *Session) Open() (net.Conn, error) {
-	if !s.client {
-		return nil, errors.New("only the client can open streams")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.err != nil {
-		return nil, s.err
-	}
-	if s.streamLimitHit {
-		return nil, ErrStreamLimit
-	}
-	if len(s.streams)+s.unopened >= MaxSessionStreams {
-		return nil, ErrStreamLimit
-	}
-	s.unopened++
-	return newStream(s, 0), nil
-}
-
-// Accept 等待并返回客户端打开的下一条流，只有服务端会收到流。会话关闭后返回错误。
-func (s *Session) Accept() (net.Conn, error) {
-	select {
-	case st := <-s.accept:
-		return st, nil
-	case <-s.done:
-		return nil, s.closeError()
-	}
-}
-
 // Close 关闭会话和底层连接，其上所有的流随之失效。
 func (s *Session) Close() error {
 	s.closeWithError(ErrSessionClosed)
@@ -149,68 +118,11 @@ func (s *Session) Close() error {
 // Done 返回的通道 在会话关闭后关闭。
 func (s *Session) Done() <-chan struct{} { return s.done }
 
-// NumStreams 返回当前打开着的流的数量。
-func (s *Session) NumStreams() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.streams) + s.unopened
-}
-
 // Retiring 返回会话是否已接近单密钥记录上限，适合让新流切往新会话。
 func (s *Session) Retiring() bool { return s.retiring.Load() }
 
 func (s *Session) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
 func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
-
-// SetIdleTimeout 让会话在没有任何流的状态持续 d 之后自动关闭；d 为 0 时不自动关闭（默认）。
-func (s *Session) SetIdleTimeout(d time.Duration) {
-	s.mu.Lock()
-	s.idleTimeout = d
-	if d <= 0 && s.idleTimer != nil {
-		s.idleTimer.Stop()
-	}
-	s.armIdleTimer()
-	s.mu.Unlock()
-}
-
-// armIdleTimer 在没有流时（重新）开始空闲计时，调用时需持有 s.mu。
-// 有流打开时不必停掉定时器：到期时会再检查一次，那时有流就什么都不做；流全部关闭时会重新从头计时。
-func (s *Session) armIdleTimer() {
-	if s.idleTimeout <= 0 || len(s.streams)+s.unopened > 0 || s.err != nil {
-		return
-	}
-	s.idleUntil = time.Now().Add(s.idleTimeout)
-	if s.idleTimer == nil {
-		s.idleTimer = time.AfterFunc(s.idleTimeout, s.idleExpired)
-		return
-	}
-	s.idleTimer.Reset(s.idleTimeout)
-}
-
-func (s *Session) idleExpired() {
-	s.mu.Lock()
-	if s.idleTimeout <= 0 || len(s.streams)+s.unopened != 0 || time.Now().Before(s.idleUntil) {
-		s.mu.Unlock()
-		return
-	}
-	closed := s.markClosedLocked(ErrSessionClosed)
-	s.mu.Unlock()
-	if closed {
-		s.conn.Close()
-	}
-}
-
-// removeStream 在流关闭时把它从会话里去掉；id 为 0 表示它还没有编号。
-func (s *Session) removeStream(id uint32) {
-	s.mu.Lock()
-	if id == 0 {
-		s.unopened--
-	} else {
-		delete(s.streams, id)
-	}
-	s.armIdleTimer()
-	s.mu.Unlock()
-}
 
 func (s *Session) closeError() error {
 	s.mu.Lock()
@@ -241,105 +153,4 @@ func (s *Session) markClosedLocked(err error) bool {
 	}
 	close(s.done)
 	return true
-}
-
-// readLoop 读取记录并分发给对应的流，读失败时关闭会话。
-// 它从不等待写操作：流的接收缓冲受流量控制约束，所以分发不会阻塞，对端的发送也就不会被卡死。
-func (s *Session) readLoop() {
-	for {
-		typ, id, payload, err := s.readFrame(false)
-		if err != nil {
-			s.closeWithError(err)
-			return
-		}
-		switch typ {
-		case FrameReady:
-			s.closeWithError(errors.New("unexpected ready frame after handshake"))
-			return
-		case FrameData:
-			if id == 0 {
-				s.closeWithError(errors.New("invalid data frame stream id 0"))
-				return
-			}
-			if !s.takeReceiveCredit(len(payload)) {
-				s.closeWithError(errors.New("peer exceeded the session window"))
-				return
-			}
-			if st := s.lookup(id, true); st == nil {
-				s.releaseReceiveCredit(len(payload))
-			} else if err := st.receive(payload); err != nil {
-				s.closeWithError(err)
-				return
-			}
-		case FrameClose:
-			if id == 0 || len(payload) != 0 {
-				s.closeWithError(errors.New("invalid close frame"))
-				return
-			}
-			if st := s.lookup(id, false); st != nil {
-				st.receiveClose()
-			}
-		case FrameReset:
-			if id == 0 || len(payload) != 0 {
-				s.closeWithError(errors.New("invalid reset frame"))
-				return
-			}
-			if st := s.lookup(id, false); st != nil {
-				st.receiveReset()
-			}
-		case FrameWindow:
-			if len(payload) != 4 {
-				s.closeWithError(errors.New("invalid window frame"))
-				return
-			}
-			increment := binary.BigEndian.Uint32(payload)
-			switch {
-			case id == 0:
-				if increment == 0 || increment > SessionWindow || !s.addSendCredit(int(increment)) {
-					s.closeWithError(errors.New("invalid session window increment"))
-					return
-				}
-			default:
-				if st := s.lookup(id, false); st != nil &&
-					(increment == 0 || increment > StreamWindow || !st.addCredit(int(increment))) {
-					s.closeWithError(errors.New("invalid stream window increment"))
-					return
-				}
-			}
-		default:
-			// 不认识的帧类型直接跳过，留给以后扩展。
-		}
-	}
-}
-
-// lookup 返回编号为 id 的流。open 为 true 且这是服务端没见过的新编号时，把它当作客户端新打开的流。
-// 已经关闭的流返回 nil，发给它的帧会被丢弃。
-func (s *Session) lookup(id uint32, open bool) *stream {
-	s.mu.Lock()
-	if st := s.streams[id]; st != nil {
-		s.mu.Unlock()
-		return st
-	}
-	if !open || s.client || id <= s.lastPeerID || s.err != nil {
-		s.mu.Unlock()
-		return nil
-	}
-	s.lastPeerID = id
-	if len(s.streams) < MaxSessionStreams {
-		st := newStream(s, id)
-		select {
-		case s.accept <- st:
-			s.streams[id] = st
-			s.mu.Unlock()
-			return st
-		default:
-		}
-	}
-	s.mu.Unlock()
-	select {
-	case s.reject <- id:
-	default:
-		s.closeWithError(errors.New("too many rejected streams"))
-	}
-	return nil
 }

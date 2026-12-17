@@ -18,57 +18,12 @@ import (
 )
 
 const (
-	dialTimeout     = 5 * time.Second
-	requestTimeout  = 10 * time.Second
-	maxUnauthRelays = 512
+	dialTimeout    = 5 * time.Second
+	requestTimeout = 10 * time.Second
+	// 客户端空闲 4～6 分钟后主动关闭，服务端多留一分钟兜底。
+	sessionIdleTimeout = 7 * time.Minute
+	maxUnauthRelays    = 512
 )
-
-type unauthTracker struct {
-	mu      sync.Mutex
-	limit   int
-	nextSeq uint64
-	active  map[uint64]func()
-}
-
-func newUnauthTracker(limit int) *unauthTracker {
-	return &unauthTracker{
-		limit:  limit,
-		active: make(map[uint64]func()),
-	}
-}
-
-// track 登记一条未认证连接；若达到上限则淘汰最早的一条未认证连接，避免拒绝新连接产生探测特征或阻塞合法握手。
-func (t *unauthTracker) track(abort func()) func() {
-	var evict func()
-	t.mu.Lock()
-	if len(t.active) >= t.limit {
-		var oldest uint64
-		first := true
-		for id := range t.active {
-			if first || id < oldest {
-				oldest = id
-				first = false
-			}
-		}
-		if !first {
-			evict = t.active[oldest]
-			delete(t.active, oldest)
-		}
-	}
-	t.nextSeq++
-	id := t.nextSeq
-	t.active[id] = abort
-	t.mu.Unlock()
-
-	if evict != nil {
-		evict()
-	}
-	return sync.OnceFunc(func() {
-		t.mu.Lock()
-		delete(t.active, id)
-		t.mu.Unlock()
-	})
-}
 
 // Server 把所有连接当作普通访问转发给真站，只有握手后发来正确认证记录的客户端才会被接管并代理。
 type Server struct {
@@ -210,6 +165,7 @@ func (s *Server) serve(ctx context.Context, client net.Conn) {
 		slog.Debug("inbound/mio: connection from " + client.RemoteAddr().String() + " ended without authentication")
 		return
 	}
+	session.SetIdleTimeout(sessionIdleTimeout)
 	// 一条认证过的连接上可以有多条流，每条流是一个代理请求。
 	ctx, cancel := context.WithCancel(ctx)
 	var streams sync.WaitGroup

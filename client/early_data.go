@@ -132,10 +132,8 @@ func (c *earlyConn) WriteTo(w io.Writer) (int64, error) {
 // 连接目标时发生的错误可能在调用 Read 时返回。
 func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error) {
 	d.early.Store(true)
-	d.mu.Lock()
-	session := d.quic
+	session := d.selectedQUIC()
 	useTCP := d.transport == config.TransportTCP || (d.transport == config.TransportAuto && session == nil)
-	d.mu.Unlock()
 	if d.ctx.Err() != nil || ctx.Err() != nil {
 		return d.Dial(ctx, target)
 	}

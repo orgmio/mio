@@ -102,3 +102,51 @@ func (d *Dialer) quicFailed(session *quicSession) {
 	d.mu.Unlock()
 	session.Close()
 }
+
+// selectedQUIC 返回当前选中的会话。自动模式下没有可用会话时先走 TCP。
+func (d *Dialer) selectedQUIC() *quicSession {
+	if d.transport == config.TransportTCP {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.quic
+}
+
+func (d *Dialer) dialWithMux(ctx context.Context, request protocol.StreamRequest) (net.Conn, *protocol.DatagramMux, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeLimit)
+	stop := context.AfterFunc(d.ctx, cancel)
+	defer stop()
+	defer cancel()
+	if err := d.ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	switch d.transport {
+	case config.TransportTCP:
+		conn, err := d.tcp.dial(ctx, request, d.early.Load())
+		return conn, nil, err
+	case config.TransportUDP:
+		session, err := d.quicSession(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if d.early.Load() {
+			session.early.probe(session.conn.Context(), session.dialStream)
+		}
+		conn, err := session.dialStream(ctx, request)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conn, session.mux, nil
+	}
+
+	if session := d.selectedQUIC(); session != nil {
+		conn, err := d.openQUIC(ctx, session, request)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conn, session.mux, nil
+	}
+	conn, err := d.startOnTCP(ctx, request)
+	return conn, nil, err
+}

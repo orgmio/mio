@@ -34,7 +34,7 @@ mio 有两条传输路径。启用两条路径时，服务端在同一个端口�
 
 ### 借用伪装站完成 TLS 握手
 
-1. 客户端必须向服务端发起 TLS 握手，将 SNI 设为 `dest`，并在首个 ClientHello 中提供 X25519（group `0x001d`）的 `key_share`，保留与它配对的私钥供 mio 认证使用。客户端也许模仿 Chrome 的 ClientHello 指纹。Go 参考实现使用 uTLS。
+1. 客户端必须向服务端发起 TLS 握手，将 SNI 设为 `dest`，并在首个 ClientHello 中提供 X25519（group `0x001d`）的 `key_share`，保留与它配对的私钥供 mio 认证使用。参考客户端使用 uTLS 的 `HelloGolang` 模式生成 Go 风格的 ClientHello，并通过 uTLS 获取认证所需的临时私钥。QUIC 使用 Go 标准库，两条路径的扩展和密钥份额可能不同。
 2. 服务端为每个入站连接拨号 `dest:dest_port`，按 TLS 记录双向原样转发，同时记下：
    - `client_random`：首个 ClientHello 的 random（32 字节）。
    - `E_pub`：ClientHello 里 `key_share` 扩展中 X25519（group `0x001d`）的份额（32 字节）。

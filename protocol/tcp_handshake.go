@@ -26,14 +26,7 @@ func Handshake(ctx context.Context, raw net.Conn, peer Peer) (*Session, error) {
 	if peer.PublicKey == nil {
 		return nil, errors.New("missing server public key")
 	}
-	spec, err := chromeSpec()
-	if err != nil {
-		return nil, fmt.Errorf("build client hello: %w", err)
-	}
-	conn := utls.UClient(raw, &utls.Config{ServerName: peer.Dest}, utls.HelloCustom)
-	if err := conn.ApplyPreset(&spec); err != nil {
-		return nil, fmt.Errorf("build client hello: %w", err)
-	}
+	conn := newTLSClient(raw, &utls.Config{ServerName: peer.Dest})
 	if err := conn.BuildHandshakeState(); err != nil {
 		return nil, fmt.Errorf("build client hello: %w", err)
 	}
@@ -130,4 +123,16 @@ func Accept(conn net.Conn, reader *bufio.Reader, shared, clientRandom, serverRan
 	session.rekey(send, recv)
 	session.start()
 	return session, nil
+}
+
+// waitReady 等待服务端的就绪帧并返回其流编号与服务端密钥份额，之前收到的真站记录会被丢弃。
+func (s *Session) waitReady() (uint32, []byte, error) {
+	typ, id, payload, err := s.readFrame(true)
+	if err != nil {
+		return 0, nil, err
+	}
+	if typ != FrameReady {
+		return 0, nil, errors.New("unexpected frame before ready")
+	}
+	return id, append([]byte(nil), payload...), nil
 }

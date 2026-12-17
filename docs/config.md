@@ -14,7 +14,7 @@ mio使用 TOML 作为配置文件格式。
 
 ## 密钥
 
-mio使用一对预共享密钥进行连接。
+mio 使用一对 X25519 静态密钥。
 
 在服务端运行：
 
@@ -22,7 +22,12 @@ mio使用一对预共享密钥进行连接。
 mio keygen
 ```
 
-以生成预共享密钥。
+命令会将两个值写到标准输出。请在私密终端运行，避免将输出写入日志。
+
+- `PrivateKey` 只填入服务端的 `private_key`，用于证明服务端身份。
+- `PublicKey` 填入客户端的 `public_key`，用于验证服务端，也兼作访问凭据。请像保护密码一样保护它和包含它的分享链接。
+
+所有使用同一公钥的客户端共享访问权限。撤销其中一个客户端的权限或处理密钥泄漏时，需要更换服务端密钥对，并向仍获授权的客户端分发新公钥。
 
 ## 日志
 
@@ -71,7 +76,7 @@ public_key = "mio keygen 输出的 PublicKey"
 
 `socks5_udp`：选填，默认 `false`。控制本地 SOCKS5 入站是否接受应用的 `UDP ASSOCIATE` 请求（即**内层被代理流量**是否允许 UDP）。
 
-> 注意不要将 `socks5_udp` 与下面的 `transport` 混淆：`socks5_udp` 管的是本地应用能不能往代理里塞 UDP 包；`transport` 管的是 mio 客户端与服务端之间的**外层隧道**走 TCP 还是 QUIC（UDP）。即使 `socks5_udp = false`，外层隧道在 `transport = "auto"` 下依然会自动升级使用 QUIC。有关它为什么默认为 `false`，参见 [QUIC 相关](about-quic.md)。
+> 注意不要将 `socks5_udp` 与下面的 `transport` 混淆：`socks5_udp` 管的是本地应用能不能往代理里塞 UDP 包；`transport` 管的是 mio 客户端与服务端之间的**外层隧道**走 TCP 还是 QUIC（UDP）。即使 `socks5_udp = false`，外层隧道在 `transport = "auto"` 下依然会自动升级使用 QUIC。有关它为什么默认为 `false`，参见 [SOCKS5 UDP 与 QUIC 隧道](socks5-udp.md)。
 
 `server`：远端服务器地址。
 

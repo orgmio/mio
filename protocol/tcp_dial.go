@@ -11,7 +11,8 @@ import (
 )
 
 const (
-	dialTimeout = 10 * time.Second
+	dialTimeout  = 10 * time.Second
+	tcpKeepAlive = 30 * time.Second
 	// handshakeTimeout 是建立 TCP 连接加上 TLS 握手的总时限。调用方的 ctx 可能永远不会结束，
 	// 没有它的话，对端接受 TCP 却不回 TLS 时握手会一直卡住。
 	handshakeTimeout = 15 * time.Second
@@ -36,7 +37,10 @@ func DialSession(ctx context.Context, peer Peer) (_ *Session, err error) {
 		}
 		slog.WarnContext(ctx, "outbound/mio: TCP dial failed", "peer", address, "stage", stage, "elapsed", time.Since(started), "err", err)
 	}()
-	dialer := net.Dialer{Timeout: dialTimeout}
+	dialer := net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: tcpKeepAlive,
+	}
 
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {

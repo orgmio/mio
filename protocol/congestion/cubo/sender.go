@@ -2,7 +2,6 @@ package cubo
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
@@ -14,7 +13,7 @@ const (
 	initialCwndPackets = 32
 	minCwndPackets     = 4
 	defaultInitRTTUs   = 100_000 // 尚未获得实测 RTT 前按 100ms 估算初始发送节奏
-	Version            = "v0.2.3"
+	Version            = "v0.2.4"
 )
 
 // Sender 实现 quic-go 的 CongestionControlEx 接口，在用户态 QUIC 连接上驱动 cubo 状态机。
@@ -35,13 +34,12 @@ type Sender struct {
 	pacingRate     uint64
 	fallbackSRTTUs uint32
 
-	caState          caState
-	lastSent         congestion.PacketNumber
-	endRecoveryAt    congestion.PacketNumber
-	ecnPending       bool
-	wasCwndLim       bool
-	lossObserveUntil monotime.Time
-	ignoreLoss       bool
+	caState       caState
+	lastSent      congestion.PacketNumber
+	endRecoveryAt congestion.PacketNumber
+	ecnPending    bool
+	ecnInRecovery bool
+	wasCwndLim    bool
 }
 
 var _ congestion.CongestionControlEx = (*Sender)(nil)
@@ -222,8 +220,14 @@ func (s *Sender) OnPacketAcked(_ congestion.PacketNumber, _ congestion.ByteCount
 
 func (s *Sender) OnCongestionEvent(number congestion.PacketNumber, lostBytes congestion.ByteCount, _ congestion.ByteCount) {
 	// lostBytes == 0 由 quic-go 的 ECN 追踪器在检测到新 ECN-CE 拥塞标记时触发。
-	if lostBytes == 0 && (s.endRecoveryAt == invalidPacketNumber || number > s.endRecoveryAt) {
+	if lostBytes != 0 {
+		return
+	}
+	if number > s.endRecoveryAt {
 		s.ecnPending = true
+	} else if s.caState == caRecovery {
+		// 同一窗口的 CE 不触发第二次退避，但本轮恢复期间不再额外提速。
+		s.ecnInRecovery = true
 	}
 }
 
@@ -257,55 +261,15 @@ func (s *Sender) OnCongestionEventEx(
 	rttUs := s.sampleRTTUs(rs.rttUs, len(ackedPackets) > 0)
 	srttUs := s.currentSRTTUs(rttUs)
 
-	// v0.2.3 两段式丢包策略：
-	// 1. 首次丢包：速率与窗口仅试降 2%，开启 3 秒观察期；
-	// 2. 3 秒观察期内：不再叠加退避；
-	// 3. 观察期满后若仍出现丢包：后续整个连接忽略丢包与 ECN，直接顶满窗口并积极推进发送节奏。
-	hasCongestion := len(lostPackets) > 0 || s.ecnPending
+	ecn := s.ecnPending
 	s.ecnPending = false
-	if s.ignoreLoss {
-		lostPackets = nil
-		rs.losses = 0
-		s.caState = caOpen
-	} else if hasCongestion {
-		if s.lossObserveUntil.IsZero() {
-			s.lossObserveUntil = eventTime.Add(3 * time.Second)
-			s.core.cancelProbe()
-			baseRate := s.core.targetRate
-			if baseRate == 0 {
-				baseRate = s.core.maxBW.get()
-			}
-			if baseRate > 0 {
-				s.core.targetRate = uint32(max(uint64(1), uint64(baseRate)*98/100))
-			}
-			s.pacingRate = max(s.pacingRate*98/100, minPacingBps)
-			s.cwnd = max(s.cwnd*98/100, minCwndPackets)
-			s.ssthresh = infiniteSsthresh
-		} else if !eventTime.Before(s.lossObserveUntil) && len(lostPackets) > 0 {
-			s.ignoreLoss = true
-			s.caState = caOpen
-			s.ssthresh = infiniteSsthresh
-			s.cwnd = s.cwndClamp
-		}
-		lostPackets = nil
-		rs.losses = 0
-	}
-
-	if rs.ackedPkts > 0 && s.caState >= caCWR {
-		largestAcked := ackedPackets[len(ackedPackets)-1].PacketNumber
-		if s.endRecoveryAt == invalidPacketNumber || largestAcked > s.endRecoveryAt {
-			if s.caState != caLoss || s.cwnd >= s.ssthresh {
-				s.core.onStateChange(caOpen, s.cwnd)
-				s.caState = caOpen
-			}
-		}
-	}
+	s.updateRecovery(ackedPackets, lostPackets, ecn, mss, srttUs, rttUs)
 
 	isCwndLim := s.wasCwndLim || priorInFlight+s.maxDatagramSize >= cwndBytes
 	if rs.ackedPkts > 0 {
 		s.wasCwndLim = false
 	}
-	if rs.ackedPkts == 0 {
+	if rs.ackedPkts == 0 && rs.losses == 0 && !ecn {
 		return
 	}
 
@@ -327,6 +291,7 @@ func (s *Sender) OnCongestionEventEx(
 		ssthresh:          s.ssthresh,
 		packetsInFlight:   s.bytesToPacketsCeil(inFlight),
 		caState:           s.caState,
+		ecnInRecovery:     s.ecnInRecovery,
 		isAppLimited:      rs.isAppLimited,
 		isCwndLimited:     isCwndLim,
 		isRwndLimited:     false,
@@ -334,20 +299,45 @@ func (s *Sender) OnCongestionEventEx(
 
 	var out ackOut
 	s.core.onAck(&s.params, &in, &out)
-	if s.ignoreLoss {
-		s.core.cruiseLock = false
-		s.core.skimActive = false
-		s.core.stallRounds = 0
-		s.cwnd = s.cwndClamp
-		bestBW := max(s.core.maxBW.get(), s.core.targetRate)
-		if bestBW > 0 {
-			s.core.targetRate = bestBW
+	s.cwnd = max(out.cwnd, minCwndPackets)
+	s.pacingRate = out.pacingRate
+}
+
+// updateRecovery 每个发送窗口最多退避一次。恢复期间的丢包仍计入核心的每轮统计。
+func (s *Sender) updateRecovery(acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo, ecn bool, mss, srtt uint32, rtt int32) {
+	newEpisode := ecn
+	for _, pkt := range lost {
+		if pkt.PacketNumber > s.endRecoveryAt {
+			newEpisode = true
+			break
 		}
-		probeRate := bwToRateBps(bestBW, s.params.probeGain, 0)
-		s.pacingRate = max(out.pacingRate, probeRate, minPacingBps)
-	} else {
-		s.cwnd = max(out.cwnd, minCwndPackets)
-		s.pacingRate = out.pacingRate
+	}
+	if newEpisode && s.caState != caLoss {
+		if s.InRecovery() {
+			s.core.onStateChange(caOpen, s.cwnd)
+		}
+		queued := ecn || s.core.isAckQueued(&ackIn{srttUs: srtt, rsRTTUs: rtt})
+		s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srtt, queued)
+		s.ecnInRecovery = false
+		s.caState = caRecovery
+		if ecn {
+			s.caState = caCWR
+		}
+		s.core.onStateChange(s.caState, s.cwnd)
+		s.endRecoveryAt = s.lastSent
+		s.cwnd = min(s.cwnd, s.ssthresh)
+		return
+	}
+	if !s.InRecovery() || (s.caState == caLoss && s.cwnd < s.ssthresh) {
+		return
+	}
+	for _, pkt := range acked {
+		if pkt.PacketNumber > s.endRecoveryAt {
+			s.ecnInRecovery = false
+			s.caState = caOpen
+			s.core.onStateChange(caOpen, s.cwnd)
+			return
+		}
 	}
 }
 
@@ -359,6 +349,7 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 	srttUs := s.currentSRTTUs(-1)
 	s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srttUs, false)
 	s.core.onStateChange(caLoss, s.cwnd)
+	s.ecnInRecovery = false
 	s.caState = caLoss
 	s.cwnd = minCwndPackets
 	if s.lastSent != invalidPacketNumber {
