@@ -58,34 +58,49 @@ func (d *Dialer) Dial(ctx context.Context, target string) (net.Conn, error) {
 }
 
 func (d *Dialer) dial(ctx context.Context, request protocol.StreamRequest) (net.Conn, error) {
+	conn, _, err := d.dialWithMux(ctx, request)
+	return conn, err
+}
+
+func (d *Dialer) dialWithMux(ctx context.Context, request protocol.StreamRequest) (net.Conn, *protocol.DatagramMux, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeLimit)
 	stop := context.AfterFunc(d.ctx, cancel)
 	defer stop()
 	defer cancel()
 	if err := d.ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	switch d.transport {
 	case config.TransportTCP:
-		return d.tcp.dial(ctx, request, d.early.Load())
+		conn, err := d.tcp.dial(ctx, request, d.early.Load())
+		return conn, nil, err
 	case config.TransportUDP:
 		session, err := d.quicSession(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if d.early.Load() {
 			session.early.probe(session.conn.Context(), session.dialStream)
 		}
-		return session.dialStream(ctx, request)
+		conn, err := session.dialStream(ctx, request)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conn, session.mux, nil
 	}
 
 	d.mu.Lock()
 	session := d.quic
 	d.mu.Unlock()
 	if session != nil {
-		return d.openQUIC(ctx, session, request)
+		conn, err := d.openQUIC(ctx, session, request)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conn, session.mux, nil
 	}
-	return d.startOnTCP(ctx, request)
+	conn, err := d.startOnTCP(ctx, request)
+	return conn, nil, err
 }
 
 func (d *Dialer) startQUICLocked() *quicDialAttempt {

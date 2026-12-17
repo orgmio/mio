@@ -289,7 +289,25 @@ request = atyp(1) ‖ address ‖ port(2)
 `00` 表示关联已就绪。拒绝时也许返回非零应答后结束流。旧服务端会把 `00` 当作未知地址类型并结束流。
 客户端必须收到 `00` 应答才可发送数据报。拒绝或无应答时只结束该关联。TCP 目标请求的格式保持不变。
 
-一个关联可以访问多个目标。双方在流上依次写出带长度的数据报。
+一个关联可以访问多个目标。根据外层传输路径不同，数据报有两种承载方式：
+
+### 1. QUIC 路径（默认，无序 QUIC DATAGRAM）
+
+在 QUIC 会话上，双方启用 RFC 9221 `DATAGRAM` 帧（`EnableDatagrams: true`）。控制流仅用于生命周期管理与协商 `assocID`：
+
+1. 服务端回复 `00` 后，紧接着在控制流上写入 **4 字节大端无符号整数 `assocID`**（非零）。
+2. 此后控制流保持空闲，不再承载任何数据报；任一方向关闭控制流即结束关联。
+3. 双方通过 QUIC `DATAGRAM` 帧直接收发不可靠、无序的数据报（无 2 字节 `length` 前缀）：
+
+```
+quic_datagram = assocID(4) ‖ atyp(1) ‖ address ‖ port(2) ‖ payload
+```
+
+丢包不重传、不阻塞后续数据报，彻底消除队头阻塞。最大单包负载受底层 QUIC 最大数据报帧长度限制。
+
+### 2. TCP 回退路径（流式分帧）
+
+当外层处于 TCP 路径时，双方在控制流上依次写出带 2 字节长度前缀的数据报：
 
 ```
 datagram = length(2) ‖ atyp(1) ‖ address ‖ port(2) ‖ payload
@@ -316,7 +334,7 @@ datagram = length(2) ‖ atyp(1) ‖ address ‖ port(2) ‖ payload
 关闭 SOCKS5 的 TCP 控制连接会结束关联。参考客户端仅接受来自控制连接对端 IP 的数据报，
 按请求提供的端口或首条有效数据报的源端口绑定，并丢弃 SOCKS5 分片（`FRAG` 非零）。
 
-之所以将内层 UDP 负载在 mio 两端之间统一封装进可靠、有序的代理流，是为了让内层应用协议与外层隧道传输路径彻底解耦：无论外层当前处于 TCP 路径还是已升级到 QUIC 路径（或中途降级回 TCP），UDP 关联都能像普通代理流一样被同一套选路与流控机制无缝接管。代价是同一条关联流上的后续数据报可能等待丢失的数据重传；流外的互联网 UDP 仍可能丢包或乱序。
+QUIC 路径下内层 UDP 直接映射为不可靠、无序的 QUIC `DATAGRAM` 帧，避免队头阻塞并降低延迟抖动；仅在回退到 TCP 路径时，才将其封装在可靠有序流上以保证连通性。
 
 ## 在其他 Go 项目中使用参考实现
 
@@ -336,7 +354,8 @@ import "github.com/orgmio/mio/protocol"
 | `DeriveKeys`                                                  | 密钥派生                                              |
 | `WriteRequest` / `ReadRequest` / `WriteReply` / `ReadReply`   | 请求格式                                              |
 | `StreamRequest` / `ReadStreamRequest` / `Session.DialRequest` | 打开 TCP 请求或 UDP 关联                              |
-| `WriteDatagram` / `ReadDatagram` / `ParseDatagram`            | UDP 关联的数据报格式                                  |
+| `WriteDatagram` / `ReadDatagram` / `ParseDatagram`            | UDP 关联的流式数据报格式（TCP 回退路径）              |
+| `DatagramMux`                                                 | QUIC 路径下基于 `assocID` 的无序数据报多路复用器      |
 | `client.Dialer.ListenUDP`                                     | 为透明代理提供以 IP 地址收发数据报的 UDP 关联         |
 | `protocol/quicauth`                                           | 标记、重放缓存与认证（`ClientAuth` / `ServerAuth`）   |
 | `Version`                                                     | Go 参考实现报告的协议版本                             |

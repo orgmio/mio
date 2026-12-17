@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"net"
@@ -13,6 +14,10 @@ import (
 
 // proxy 读取客户端的目标地址请求，连上目标后双向转发，结束时关闭 conn。
 func (s *Server) proxy(ctx context.Context, conn net.Conn) {
+	s.proxyWithMux(ctx, conn, nil)
+}
+
+func (s *Server) proxyWithMux(ctx context.Context, conn net.Conn, mux *protocol.DatagramMux) {
 	defer conn.Close()
 	from := conn.RemoteAddr().String()
 
@@ -32,7 +37,17 @@ func (s *Server) proxy(ctx context.Context, conn net.Conn) {
 	}
 	if request.UDPAssociate {
 		if err := protocol.WriteReply(conn, true); err == nil {
-			relayUDPAssociation(ctx, conn)
+			if mux != nil {
+				id, rx, unregister := mux.Allocate()
+				defer unregister()
+				var idBuf [4]byte
+				binary.BigEndian.PutUint32(idBuf[:], id)
+				if _, err := conn.Write(idBuf[:]); err == nil {
+					relayUDPAssociationDatagram(ctx, conn, mux, id, rx)
+				}
+			} else {
+				relayUDPAssociation(ctx, conn)
+			}
 		}
 		return
 	}

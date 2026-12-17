@@ -42,9 +42,12 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 		return socks5.SendReply(writer, statute.RepServerFailure, nil)
 	}
 	defer relay.Close()
-	tunnel, err := node.dialer.dial(ctx, protocol.StreamRequest{UDPAssociate: true})
+	tunnel, mux, assocID, rx, unregister, err := node.dialer.dialUDP(ctx)
 	if err != nil {
 		return socks5.SendReply(writer, statute.RepServerFailure, nil)
+	}
+	if unregister != nil {
+		defer unregister()
 	}
 	defer tunnel.Close()
 	unblock := context.AfterFunc(ctx, func() {
@@ -64,36 +67,55 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 	go func() {
 		defer close(sent)
 		defer cancel()
-		forwardErr = forwardSOCKSDatagrams(relay, tunnel, peer.AddrPort().Addr().Unmap(), request.RawDestAddr.Port, &client)
+		forwardErr = forwardSOCKSDatagrams(relay, tunnel, mux, assocID, peer.AddrPort().Addr().Unmap(), request.RawDestAddr.Port, &client)
 	}()
 
 	reply := make([]byte, socksUDPHeaderSize+protocol.MaxDatagramSize)
 	for {
 		clear(reply[:socksUDPHeaderSize])
-		datagram, err := protocol.ReadDatagram(tunnel, reply[socksUDPHeaderSize:])
-		if err != nil {
-			cancel()
-			<-sent
-			if forwardErr != nil {
+		var datagram []byte
+		if mux != nil {
+			select {
+			case <-ctx.Done():
+				<-sent
 				return forwardErr
+			case pkt, ok := <-rx:
+				if !ok {
+					cancel()
+					<-sent
+					return forwardErr
+				}
+				if len(pkt) > protocol.MaxDatagramSize {
+					continue
+				}
+				n := copy(reply[socksUDPHeaderSize:], pkt)
+				datagram = reply[socksUDPHeaderSize : socksUDPHeaderSize+n]
 			}
-			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-				return nil
+		} else {
+			var err error
+			datagram, err = protocol.ReadDatagram(tunnel, reply[socksUDPHeaderSize:])
+			if err != nil {
+				cancel()
+				<-sent
+				if forwardErr != nil {
+					return forwardErr
+				}
+				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+					return nil
+				}
+				return err
 			}
-			return err
 		}
 		if _, _, err := protocol.ParseDatagram(datagram); err != nil {
 			continue
 		}
 		if addr := client.Load(); addr != nil {
-			if _, err := relay.WriteToUDPAddrPort(reply[:socksUDPHeaderSize+len(datagram)], *addr); err == nil {
-				relay.SetReadDeadline(time.Now().Add(socksUDPIdleTimeout))
-			}
+			relay.WriteToUDPAddrPort(reply[:socksUDPHeaderSize+len(datagram)], *addr)
 		}
 	}
 }
 
-func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, peer netip.Addr, port int, client *atomic.Pointer[netip.AddrPort]) error {
+func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, mux *protocol.DatagramMux, assocID uint32, peer netip.Addr, port int, client *atomic.Pointer[netip.AddrPort]) error {
 	// 多预留 1 个字节，用于识别超长或被截断的数据报。
 	packet := make([]byte, socksUDPHeaderSize+protocol.MaxDatagramSize+1)
 	for {
@@ -119,6 +141,12 @@ func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, peer netip.Addr,
 		}
 		if client.Load() == nil {
 			client.Store(&addr)
+		}
+		if mux != nil {
+			if err := mux.Send(assocID, datagram); err != nil {
+				return err
+			}
+			continue
 		}
 		relay.SetReadDeadline(time.Now().Add(socksUDPIdleTimeout))
 		tunnel.SetWriteDeadline(time.Now().Add(socksUDPIdleTimeout))

@@ -31,6 +31,7 @@ type quicSession struct {
 	conn      *quic.Conn
 	transport *quic.Transport
 	udp       *net.UDPConn
+	mux       *protocol.DatagramMux
 	closeOnce sync.Once
 	early     earlySupport
 }
@@ -48,6 +49,7 @@ func quicClientConfig() *quic.Config {
 		KeepAlivePeriod:                15 * time.Second,
 		MaxStreamReceiveWindow:         32 << 20,
 		MaxConnectionReceiveWindow:     64 << 20,
+		EnableDatagrams:                true,
 	}
 }
 
@@ -145,6 +147,8 @@ func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr) (*q
 		session.Close()
 		return nil, fmt.Errorf("quic auth failed (wrong public key, or incompatible with local mio protocol %s): %w", protocol.Version, err)
 	}
+	session.mux = protocol.NewDatagramMux(conn)
+	go session.mux.Run(conn.Context())
 	context.AfterFunc(conn.Context(), session.Close)
 	slog.InfoContext(ctx, "outbound/mio: QUIC mio session ready", "peer", addr.String())
 	return session, nil

@@ -56,6 +56,7 @@ func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
 		InitialConnectionReceiveWindow: 16 << 20,
 		MaxConnectionReceiveWindow:     64 << 20,
 		MaxIncomingStreams:             1024,
+		EnableDatagrams:                true,
 	})
 	if err != nil {
 		sock.Close()
@@ -116,13 +117,15 @@ func (s *Server) handleQUIC(ctx context.Context, conn *quic.Conn, releaseAuth fu
 		return
 	}
 	releaseAuth()
+	mux := protocol.NewDatagramMux(conn)
+	streams.Go(func() { mux.Run(ctx) })
 	for {
 		stream, err := conn.AcceptStream(ctx)
 		if err != nil {
 			return
 		}
 		client := protocol.NewStreamConn(stream, func() { stream.CancelRead(0) }, conn.LocalAddr(), conn.RemoteAddr())
-		streams.Go(func() { s.proxy(ctx, client) })
+		streams.Go(func() { s.proxyWithMux(ctx, client, mux) })
 	}
 }
 
