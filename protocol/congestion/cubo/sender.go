@@ -2,6 +2,7 @@ package cubo
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
@@ -13,6 +14,7 @@ const (
 	initialCwndPackets = 32
 	minCwndPackets     = 4
 	defaultInitRTTUs   = 100_000 // 尚未获得实测 RTT 前按 100ms 估算初始发送节奏
+	Version            = "v0.2.3"
 )
 
 // Sender 实现 quic-go 的 CongestionControlEx 接口，在用户态 QUIC 连接上驱动 cubo 状态机。
@@ -33,11 +35,13 @@ type Sender struct {
 	pacingRate     uint64
 	fallbackSRTTUs uint32
 
-	caState       caState
-	lastSent      congestion.PacketNumber
-	endRecoveryAt congestion.PacketNumber
-	ecnPending    bool
-	wasCwndLim    bool
+	caState          caState
+	lastSent         congestion.PacketNumber
+	endRecoveryAt    congestion.PacketNumber
+	ecnPending       bool
+	wasCwndLim       bool
+	lossObserveUntil monotime.Time
+	ignoreLoss       bool
 }
 
 var _ congestion.CongestionControlEx = (*Sender)(nil)
@@ -201,6 +205,25 @@ func (s *Sender) OnCongestionEventEx(
 	nowUs := s.nowUs(eventTime)
 	mss := uint32(max(s.maxDatagramSize, 1))
 
+	if s.ignoreLoss {
+		lostPackets = nil
+		s.ecnPending = false
+	} else if len(lostPackets) > 0 {
+		if s.lossObserveUntil.IsZero() {
+			s.lossObserveUntil = eventTime.Add(3 * time.Second)
+			s.pacingRate = max(s.pacingRate*98/100, minPacingBps)
+			s.cwnd = max(s.cwnd*98/100, minCwndPackets)
+			s.ssthresh = s.cwnd
+			lostPackets = nil
+		} else if !eventTime.Before(s.lossObserveUntil) {
+			s.ignoreLoss = true
+			s.cwnd = s.cwndClamp
+			lostPackets = nil
+		} else {
+			lostPackets = nil
+		}
+	}
+
 	cwndBytes := s.GetCongestionWindow()
 	bdpBytes := congestion.ByteCount(s.core.bdpPkts(mss)) * s.maxDatagramSize
 	if priorInFlight+s.maxDatagramSize < min(cwndBytes, max(bdpBytes, s.maxDatagramSize*minCwndPackets)) {
@@ -310,7 +333,11 @@ func (s *Sender) OnCongestionEventEx(
 
 	var out ackOut
 	s.core.onAck(&s.params, &in, &out)
-	s.cwnd = max(out.cwnd, minCwndPackets)
+	if s.ignoreLoss {
+		s.cwnd = s.cwndClamp
+	} else {
+		s.cwnd = max(out.cwnd, minCwndPackets)
+	}
 	s.pacingRate = out.pacingRate
 }
 
