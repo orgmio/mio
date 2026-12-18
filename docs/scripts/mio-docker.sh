@@ -233,7 +233,11 @@ for u in https://api.ipify.org https://ifconfig.me/ip https://ipinfo.io/ip; do
 done
 PUBIP=${PUBIP:-<服务器IP>}
 NODE_NAME="MIO-$(hostname -s)"
-LINK="mio://$PUBIP:$PORT?dest=$DEST&public_key=$PUBKEY#$NODE_NAME"
+# 仅编码分享链接，配置文件保留原始公钥。
+link_key=${PUBKEY//+/%2B}
+link_key=${link_key//\//%2F}
+link_key=${link_key//=/%3D}
+LINK="mio://$PUBIP:$PORT?dest=$DEST&public_key=$link_key#$NODE_NAME"
 
 cat > "$tmp/info" <<EOF
 port = $PORT

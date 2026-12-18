@@ -1,6 +1,4 @@
-// Package cubo adapts libcubo v0.2.5 (92abc48) to QUIC.
-// Rates use 64 bytes/s units and gains use Q8 fixed point.
-// QUIC also suppresses recovery probes after ECN in the same window.
+// Package cubo implements the Cubo delivery-rate controller for QUIC.
 package cubo
 
 type caState uint8
@@ -19,69 +17,23 @@ const (
 	phaseFastStart phase = iota
 	phaseActiveProbe
 	phaseRefRTT
+	phaseDrain
 )
 
-type flatLossState uint8
-
-const (
-	flatLossIdle flatLossState = iota
-	flatLossSkipPartial
-	flatLossMeasure
-	flatLossCooldown
-	flatLossPlateau
-	flatLossReprobe
-	flatLossShortHold
-)
-
-// coreState mirrors struct cubo_state in libcubo, keeping union members
-// isolated in dedicated fields since userspace Go has no 88-byte icsk_ca_priv cap.
 type coreState struct {
-	maxBW          minmax
-	targetRate     uint32
-	roundBWHi      uint32
-	fastBaseBW     uint32
-	probeDelivered uint32
-	preDipRate     uint32
-
-	minRTTUs      uint32
-	minRTTStampMs uint32
-	lastRTTUs     uint32
-	refRTTMinUs   uint32
-	prevSRTTUs    uint32
-
-	nextRTTDelivered  uint32
-	roundCnt          uint32
-	savedCwnd         uint32
-	refRTTDoneMs      uint32
-	flatLossUntilMs   uint32
-	probeDoneMs       uint32
-	safeRate          uint32
-	flatLossBaseline  uint32
-	plateauPacingRate uint32
-	plateauRate       uint32
-
-	extraAckedPkts uint32
-	roundDelivered uint32
-	roundLosses    uint32
-
-	hasRTT, roundStart, idleRestart, episodeCut, recoveringDip bool
-	refArmed, refDrained, refAborted, hasFlatLoss, contesting  bool
-	rttVerified, probeActive, probeWait, holdProbe             bool
-	cruiseLock, skimActive                                     bool
-
-	phase            phase
-	caStatePrev      caState
-	probeStep        uint32
-	probeRounds      uint8
-	cleanRounds      uint8
-	stallRounds      uint8
-	skimRounds       uint8
-	flatLoss         flatLossState
-	plateauRounds    uint8
-	plateauBackoff   uint8
-	shortBackoff     uint8
-	shortClean       uint8
-	routeShiftRounds uint8
+	maxBW                                                    minmax
+	targetRate, roundBWHi, fastBaseBW, safeRate              uint32
+	minRTTUs, minRTTStampMs, candidateUs                     uint32
+	roundCnt, nextRTTDelivered, savedCwnd                    uint32
+	probeDelivered, measureDelivered, shrinkBW               uint32
+	phaseStartUs                                             uint64
+	roundDelivered, roundLosses, samples, elevated           uint32
+	phase                                                    phase
+	caStatePrev                                              caState
+	step, stallRounds, queued, candidates, waitRounds, lossy uint32
+	hasRTT, idleRestart, episodeCut, limited, restore        bool
+	probeActive, probeOK, draining, restricted, policer      bool
+	measuring, skim, skimDone, refDrained                    bool
 }
 
 // ackIn mirrors struct cubo_ack_in.
@@ -128,115 +80,34 @@ func (c *coreState) init(p *params, nowUs uint64, srttUs, rttHintUs, cwnd, mss u
 }
 
 func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
-	now := nowMs(in.nowUs)
-
-	if c.roundCnt == 0 && c.nextRTTDelivered == 0 {
-		c.nextRTTDelivered = in.delivered
-	}
-	if c.flatLoss != flatLossIdle && in.caState != caCWR &&
-		(c.isAckQueued(in) || (c.flatLoss == flatLossCooldown && int32(now-c.flatLossUntilMs) >= 0)) {
-		c.clearFlatLossTrial()
-	}
-
-	contracted := c.updateMeasurements(p, in)
-
-	if c.refAborted {
-		c.minRTTStampMs = now
-		c.refAborted = false
-	}
-	if c.phase == phaseRefRTT && in.caState >= caCWR {
-		c.resetRefRTTState()
-		c.savedCwnd = in.cwnd
-		c.minRTTStampMs = now
-	}
-	if c.phase == phaseActiveProbe && in.rsRTTUs > 0 {
-		c.lastRTTUs = uint32(in.rsRTTUs)
-	}
-
-	c.updateMinRTT(p, in, now)
-
-	if c.idleRestart && in.ackedSacked > 0 {
-		c.idleRestart = false
-	}
-	c.checkFastStartDone(p, in)
-
-	if c.phase == phaseActiveProbe {
-		if !contracted {
-			c.advanceActiveProbe(p, in)
-		}
-		if in.rsRTTUs > 0 {
-			c.lastRTTUs = uint32(in.rsRTTUs)
-		}
-	}
-
-	cwnd := c.updateCwnd(p, in, now, contracted)
-	if in.cwndClamp > 0 {
-		cwnd = clamp(cwnd, minCwndPackets, max(in.cwndClamp, minCwndPackets))
-	} else {
-		cwnd = max(cwnd, minCwndPackets)
-	}
-
+	c.observeRTT(in)
+	d := c.measure(in)
+	c.advance(p, in, d)
+	out.cwnd = c.updateCwnd(p, in)
+	out.pacingRate = c.pace(p, in)
 	c.caStatePrev = in.caState
 	if in.caState < caCWR {
 		c.episodeCut = false
 	}
-	out.cwnd = cwnd
-	out.pacingRate = c.updatePacingRate(p, in, cwnd)
-	if !contracted && c.canProbeLoss(in) {
-		best := c.maxBW.get()
-		gain := min(p.probeGain, gainUnit+gainUnit/8)
-		out.pacingRate = max(out.pacingRate, bwToRateBps(best, gain, in.maxPacingRate))
-	}
-	if c.phase == phaseActiveProbe {
-		c.prevSRTTUs = in.srttUs
-	}
 }
 
 func (c *coreState) onStateChange(state caState, cwnd uint32) {
-	if c.phase == phaseRefRTT && state >= caCWR {
-		c.resetRefRTTState()
+	if state >= caCWR && c.caStatePrev < caCWR {
 		c.savedCwnd = cwnd
-		c.refAborted = true
 	}
-	switch {
-	case state == caLoss:
-		if c.caStatePrev < caCWR {
-			c.savedCwnd = cwnd
-		} else {
-			c.savedCwnd = max(c.savedCwnd, cwnd)
-		}
-	case state == caRecovery || state == caCWR:
-		if c.caStatePrev < caCWR {
-			c.savedCwnd = cwnd
-		}
-	case state < caCWR:
+	if state == caLoss {
+		c.restore = true
+	}
+	if state < caCWR {
 		c.episodeCut = false
 	}
 	c.caStatePrev = state
 }
 
-// onTxStart handles transmission restarting after an application-limited
-// period and returns the pacing rate to use.
-func (c *coreState) onTxStart(p *params, isAppLimited bool, maxPacingRate, currentPacingRate uint64) uint64 {
-	if !isAppLimited {
-		return currentPacingRate
+func (c *coreState) onTxStart(_ *params, limited bool, cap, current uint64) uint64 {
+	if limited && c.phase == phaseActiveProbe && c.maxBW.get() != 0 {
+		c.idleRestart = true
+		return bwToRateBps(c.maxBW.get(), gainUnit, cap)
 	}
-	c.cancelProbe()
-	c.idleRestart = true
-	bw := c.maxBW.get()
-	if c.phase == phaseFastStart {
-		var startup uint64
-		if bw > 0 {
-			startup = bwToRateBps(bw, p.startupGain, maxPacingRate)
-		}
-		return max(currentPacingRate, startup)
-	}
-	rate := c.targetRate
-	if rate == 0 {
-		rate = bw
-	}
-	if rate > 0 {
-		return bwToRateBps(rate, gainUnit, maxPacingRate)
-	}
-	return currentPacingRate
+	return current
 }

@@ -85,144 +85,6 @@ func TestLossBackoff(t *testing.T) {
 	}
 }
 
-func TestFlatLossTrialAndCliffRetention(t *testing.T) {
-	p := defaultParams()
-	// 1. Light baseline loss (< 1.5%): rebounds to preDipRate when loss drops to 0.
-	c := coreState{
-		phase: phaseActiveProbe, hasRTT: true, minRTTUs: 20_000, targetRate: 10_000,
-		roundDelivered: 200, roundLosses: 1, // ~0.5% = 49 bp < 150 bp
-	}
-	c.maxBW.reset(0, 10_000)
-	c.ssthresh(&p, 100, 1200, 20_000, false)
-	if c.targetRate != 9_900 || c.flatLoss != flatLossSkipPartial || c.preDipRate != 10_000 {
-		t.Fatalf("flat loss should trial a 1%% dip, got %+v", c)
-	}
-	in := ackIn{nowUs: usecPerSec, srttUs: 20_000, rsRTTUs: 20_000, mss: 1200, cwnd: 100}
-	c.finishFlatLossRound(&in) // SKIP_PARTIAL -> MEASURE
-	c.roundDelivered, c.roundLosses = 200, 0
-	c.finishFlatLossRound(&in) // MEASURE -> rebounds
-	if c.targetRate != 10_000 {
-		t.Fatalf("light flat loss should rebound to 10000, got %d", c.targetRate)
-	}
-
-	// 2. Significant cliff loss (>= 1.5%): keeps post-dip rate when dip eliminates loss completely.
-	c2 := coreState{
-		phase: phaseActiveProbe, hasRTT: true, minRTTUs: 20_000, targetRate: 10_000,
-		roundDelivered: 200, roundLosses: 5, // ~2.4% = 243 bp >= 150 bp
-	}
-	c2.maxBW.reset(0, 10_000)
-	c2.ssthresh(&p, 100, 1200, 20_000, false)
-	c2.finishFlatLossRound(&in) // SKIP_PARTIAL -> MEASURE
-	c2.roundDelivered, c2.roundLosses = 200, 0
-	c2.finishFlatLossRound(&in) // MEASURE -> stays at 9900
-	if c2.targetRate != 9_900 {
-		t.Fatalf("cliff flat loss eliminated by dip should keep clean 9900 rate, got %d", c2.targetRate)
-	}
-}
-
-func TestTimelyRTTCalibrationAndCruiseLock(t *testing.T) {
-	p := defaultParams()
-	var c coreState
-	var out ackOut
-
-	// 1. Timely upward route-shift calibration without waiting 15s and without entering REF_RTT.
-	c.init(&p, 1_000_000, 20_000, 20_000, 175, 1460, 0)
-	in := ackIn{
-		nowUs: 1_020_000, delivered: 172, priorDelivered: 0, rsDelivered: 172,
-		rsIntervalUs: 20_000, rsRTTUs: 20_000, ackedSacked: 172, srttUs: 20_000,
-		mss: 1460, cwnd: 180, cwndClamp: 100_000, ssthresh: infiniteSsthresh,
-		packetsInFlight: 170, caState: caOpen, isCwndLimited: true,
-	}
-	c.onAck(&p, &in, &out)
-	c.phase = phaseActiveProbe
-	c.targetRate = c.maxBW.get()
-
-	in.nowUs += 2_600_000
-	for range 6 {
-		in.nowUs += 36_000
-		in.priorDelivered = in.delivered
-		in.delivered += 172
-		in.rsDelivered = 172
-		in.rsIntervalUs = 20_000
-		in.rsRTTUs = 36_000
-		in.srttUs = 36_000
-		in.packetsInFlight = 310
-		in.cwnd = out.cwnd
-		c.onAck(&p, &in, &out)
-		if c.phase != phaseActiveProbe {
-			t.Fatalf("expected to stay in ACTIVE_PROBE without REF_RTT, got %d", c.phase)
-		}
-	}
-	if c.minRTTUs != 36_000 {
-		t.Fatalf("expected timely upward minRTT calibration to 36000, got %d", c.minRTTUs)
-	}
-
-	// 2. Knee-seeking cruiseLock & immediate wake-up when queue drains flat.
-	c.init(&p, 2_000_000, 20_000, 20_000, 180, 1460, 0)
-	in.nowUs = 2_020_000
-	in.priorDelivered = 0
-	in.delivered = 172
-	in.rsDelivered = 172
-	in.rsIntervalUs = 20_000
-	in.rsRTTUs = 20_000
-	in.ackedSacked = 172
-	in.srttUs = 20_000
-	in.cwnd = 190
-	in.packetsInFlight = 172
-	c.onAck(&p, &in, &out)
-	c.phase = phaseActiveProbe
-	c.probeRounds = 3
-	c.targetRate = c.maxBW.get()
-
-	in.nowUs += 20_000
-	in.priorDelivered = in.delivered
-	in.delivered += 172
-	c.onAck(&p, &in, &out)
-	if !c.probeActive {
-		t.Fatal("expected upward probe to activate")
-	}
-
-	// Probe hits buffer knee: RTT rises to 28ms, delivery unchanged -> locks knee!
-	in.nowUs += 28_000
-	in.priorDelivered = in.delivered
-	in.delivered += 172
-	in.rsRTTUs = 28_000
-	in.srttUs = 27_000
-	in.packetsInFlight = 220
-	c.onAck(&p, &in, &out)
-	if !c.cruiseLock || c.probeActive || c.targetRate != c.maxBW.get() {
-		t.Fatalf("expected cruiseLock=true probeActive=false targetRate=maxBW, got %+v", c)
-	}
-
-	for range 5 {
-		in.nowUs += 27_000
-		in.priorDelivered = in.delivered
-		in.delivered += 172
-		in.rsRTTUs = 27_000
-		in.srttUs = 27_000
-		in.packetsInFlight = 185
-		c.onAck(&p, &in, &out)
-		if !c.cruiseLock || c.probeActive {
-			t.Fatal("expected cruiseLock to remain locked while standing queue lingers")
-		}
-		if out.pacingRate < c.bwBps()*95/100 {
-			t.Fatalf("pacingRate %d dropped below 95%% of bw %d", out.pacingRate, c.bwBps())
-		}
-	}
-
-	// Queue underflows flat -> wakes up immediately on the next ACK!
-	in.nowUs += 20_000
-	in.priorDelivered = in.delivered
-	in.delivered += 172
-	in.rsRTTUs = 20_000
-	in.srttUs = 20_500
-	in.packetsInFlight = 170
-	c.onAck(&p, &in, &out)
-	if c.cruiseLock || !c.probeActive {
-		t.Fatalf("expected cruiseLock to unlock and probe immediately when queue drained flat, got cruiseLock=%v probeActive=%v", c.cruiseLock, c.probeActive)
-	}
-}
-
 func TestECNFastStartExitUndoAndUptimeWraparound(t *testing.T) {
 	p := defaultParams()
 	var c coreState
@@ -256,7 +118,7 @@ func TestECNFastStartExitUndoAndUptimeWraparound(t *testing.T) {
 
 	// Transition CWR -> Recovery in same episode must not double-cut cwnd.
 	ss := c.ssthresh(&p, out.cwnd, 1460, 16_000, true)
-	if want := (120 * (100 - p.congLossPct)) / 100; ss != want {
+	if want := uint32(108); ss != want {
 		t.Fatalf("ssthresh on CWR->Recovery = %d, want %d", ss, want)
 	}
 	c.onStateChange(caOpen, ss)
@@ -328,7 +190,7 @@ func TestStartupWindowGrowth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sample := in
 			tc.change(&sample)
-			if got := c.updateCwnd(&p, &sample, 1000, false); got != tc.want {
+			if got := c.updateCwnd(&p, &sample); got != tc.want {
 				t.Fatalf("cwnd=%d want %d", got, tc.want)
 			}
 		})

@@ -1,56 +1,5 @@
 package cubo
 
-func (c *coreState) resetContractedBW(newBW64, mss uint32) uint32 {
-	cur := c.maxBW.reset(c.roundCnt, newBW64)
-	c.cancelProbe()
-	c.probeStep = 0
-	c.targetRate = cur
-	c.clearFlatLossTrial()
-	c.cleanRounds = 0
-	c.stallRounds = 0
-	c.probeRounds = 0
-	c.cruiseLock = false
-	c.skimActive = false
-	c.skimRounds = 0
-	c.hasFlatLoss = false
-	c.contesting = false
-
-	// Cap savedCwnd so undoCwnd cannot resurrect a pre-collapse giant window.
-	newBDP := c.bdpPkts(mss)
-	if capSaved := newBDP + max(newBDP>>2, 4); c.savedCwnd > capSaved {
-		c.savedCwnd = max(minCwndPackets, capSaved)
-	}
-	return cur
-}
-
-func (c *coreState) updateAckAggregation(in *ackIn) {
-	bw := c.maxBW.get()
-	short := c.isShortRTT()
-	if bw == 0 || in.ackedSacked <= 1 || in.rsIntervalUs <= 0 ||
-		in.isAppLimited || in.isRwndLimited || short {
-		if c.extraAckedPkts > 0 && (short || c.roundStart) {
-			if short {
-				c.extraAckedPkts = 0
-			} else {
-				c.extraAckedPkts = (c.extraAckedPkts * 3) >> 2
-			}
-		}
-		return
-	}
-	bdp := c.bdpPkts(in.mss)
-	expected := max(bdp/8, 2)
-	if in.ackedSacked > expected {
-		burst := min(in.ackedSacked-expected, bdp>>1, u16Max)
-		if burst > c.extraAckedPkts {
-			c.extraAckedPkts = burst
-		} else {
-			c.extraAckedPkts = (c.extraAckedPkts*7 + burst) >> 3
-		}
-	} else if c.roundStart {
-		c.extraAckedPkts = (c.extraAckedPkts * 3) >> 2
-	}
-}
-
 func (c *coreState) sampleBW64(in *ackIn, mss, curBW uint32) uint32 {
 	bytes := in.deliveredBytes(mss)
 	eff := uint32(in.rsIntervalUs)
@@ -89,62 +38,106 @@ func (c *coreState) sampleBW64(in *ackIn, mss, curBW uint32) uint32 {
 
 // updateMeasurements updates packet-timed rounds, delivery rate samples and
 // detects sudden bottleneck contraction.
-func (c *coreState) updateMeasurements(p *params, in *ackIn) bool {
-	mss := safeMSS(in.mss)
-	curBW := c.maxBW.get()
-	contracted := false
-
-	c.roundStart = false
-	if int32(in.priorDelivered-c.nextRTTDelivered) >= 0 {
+// Round accounting uses newly ACKed packets, not overlapping rate samples.
+func (c *coreState) measure(in *ackIn) uint32 {
+	if in.ackedSacked > 0 && int32(in.priorDelivered-c.nextRTTDelivered) >= 0 {
+		c.finishRound(in)
 		c.nextRTTDelivered = in.delivered
-		c.roundCnt++
-		c.roundStart = true
-		if c.phase == phaseActiveProbe {
-			contracted = c.onActiveProbeRound(p, in, mss, &curBW)
+	}
+	limited := in.isAppLimited || in.isRwndLimited || (c.phase == phaseFastStart && !in.isCwndLimited && uint64(in.packetsInFlight)+uint64(in.ackedSacked) < uint64(in.cwnd/4))
+	c.limited = c.limited || limited
+	if in.rsRTTUs > 0 && c.hasRTT {
+		if c.samples == 255 {
+			c.samples >>= 1
+			c.elevated >>= 1
 		}
-		if c.phase != phaseFastStart {
-			c.roundBWHi, c.roundDelivered, c.roundLosses = 0, 0, 0
+		c.samples++
+		if uint32(in.rsRTTUs) > c.queueThreshold() {
+			c.elevated++
 		}
 	}
-
-	if in.ackedSacked > 0 {
-		c.roundDelivered = satU16(c.roundDelivered + min(in.ackedSacked, u16Max))
-	}
+	c.roundDelivered += min(in.ackedSacked, u16Max-c.roundDelivered)
 	if in.rsLosses > 0 {
-		c.roundLosses = satU16(c.roundLosses + uint32(in.rsLosses))
+		c.roundLosses += min(uint32(in.rsLosses), u16Max-c.roundLosses)
 	}
-	c.updateAckAggregation(in)
+	if in.rsIntervalUs <= 0 || in.rsDelivered == 0 {
+		return 0
+	}
+	bw := c.maxBW.get()
+	d := c.sampleBW64(in, safeMSS(in.mss), bw)
+	c.roundBWHi = max(c.roundBWHi, d)
+	if !limited && c.phase == phaseFastStart && c.fastBaseBW == 0 {
+		c.fastBaseBW = d
+	}
+	if (!limited && c.phase != phaseRefRTT) || d > bw {
+		c.maxBW.runningMax(bwWinRounds, c.roundCnt, d)
+	}
+	return d
+}
 
-	if in.rsDelivered == 0 || in.rsIntervalUs <= 0 {
-		return contracted
+func (c *coreState) finishRound(in *ackIn) {
+	d, bw := c.roundBWHi, c.maxBW.get()
+	high := 10*c.elevated > 9*c.samples
+	loss := c.roundDelivered >= 32 && c.roundLosses*49 >= c.roundDelivered
+	defer func() {
+		c.samples, c.elevated, c.roundDelivered, c.roundLosses, c.roundBWHi = 0, 0, 0, 0, 0
+		c.limited = false
+	}()
+	if d == 0 || c.limited || c.phase == phaseRefRTT {
+		return
 	}
-	sample := c.sampleBW64(in, mss, curBW)
-	if !in.isAppLimited && sample > c.roundBWHi {
-		c.roundBWHi = sample
-	}
-
-	// Immediate contraction reset on genuine sudden link collapse.
-	if c.phase >= phaseActiveProbe && c.probeRounds >= 3 && !in.isAppLimited &&
-		curBW > 0 && c.isAckQueued(in) && sample < curBW>>1 &&
-		((in.rsLosses >= 8 && uint32(in.rsLosses)*2 >= in.rsDelivered) ||
-			(c.roundLosses >= 8 && c.roundDelivered >= 20 && c.roundLosses*2 >= c.roundDelivered)) {
-		c.resetContractedBW(sample, mss)
-		return true
-	}
-
-	if !in.isAppLimited || sample >= curBW {
-		prev := curBW
-		newMax := c.maxBW.runningMax(bwWinRounds, c.roundCnt, sample)
-		// Keep the legacy recovery path for lossy and contested flows, and
-		// adopt proven lossless unqueued delivery gains immediately.
-		if c.phase == phaseActiveProbe && !c.probeActive && c.flatLoss == flatLossIdle &&
-			(c.targetRate == 0 || c.contesting || c.hasFlatLoss || (newMax > prev && !c.isAckQueued(in) && in.rsLosses == 0)) &&
-			newMax > c.targetRate && in.caState < caCWR {
-			c.targetRate = newMax
-			if newMax > prev && c.isDelayFlat(in.srttUs) && c.cleanRounds < 15 {
-				c.cleanRounds++
-			}
+	c.roundCnt++
+	if c.roundLosses > 0 && !high && !c.isShortRTT() {
+		c.lossy = min(c.lossy+1, 3)
+	} else {
+		if high || c.isShortRTT() {
+			c.lossy = 0
+		} else if c.lossy > 0 {
+			c.lossy--
 		}
 	}
-	return contracted
+	if !high && c.roundLosses*8 > c.roundDelivered && c.roundDelivered >= 32 && (c.isShortRTT() || c.phase == phaseActiveProbe) {
+		c.policer = true
+	}
+	if high {
+		c.queued = min(c.queued+1, 2)
+	} else {
+		c.queued = 0
+	}
+	if c.phase == phaseFastStart {
+		if c.fastBaseBW == 0 || 4*uint64(bw) >= 5*uint64(c.fastBaseBW) {
+			c.fastBaseBW = bw
+			c.stallRounds = 0
+		} else {
+			c.stallRounds++
+		}
+		if c.stallRounds >= 4 || loss || (c.queued >= 2 && c.stallRounds > 0) {
+			c.phase = phaseDrain
+			c.phaseStartUs = in.nowUs
+		}
+	}
+	// Leave room for packet rounding in the 0.75x drain phase.
+	shrank := 100*uint64(d) < 74*uint64(bw)
+	if (high || c.roundLosses > 0) && shrank {
+		if c.shrinkBW > 0 {
+			bw = c.maxBW.reset(c.roundCnt, max(c.shrinkBW, d))
+			c.savedCwnd = c.bdpPkts(in.mss)
+			c.shrinkBW = 0
+		} else {
+			c.shrinkBW = d
+			c.savedCwnd = min(c.savedCwnd, scale(rateToPkts(d, c.minRTTUs, in.mss), 640))
+		}
+	} else {
+		c.shrinkBW = 0
+	}
+	if c.phase == phaseActiveProbe && (loss || c.shrinkBW > 0 || (c.queued >= 2 && shrank)) {
+		c.cruise(in.nowUs, 4)
+		c.restricted = true
+		if high || c.shrinkBW > 0 {
+			c.targetRate = min(bw, d)
+		}
+		c.step = 0
+	} else if c.shrinkBW == 0 {
+		c.restricted = false
+	}
 }

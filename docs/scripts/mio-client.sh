@@ -27,6 +27,23 @@ CONF="$DIR/config.toml"
 PIDFILE="$DIR/mio.pid"
 LOG="$DIR/mio.log"
 log() { echo "[mio-client] $*"; }
+# 逐字节解码一次，禁止控制字符进入命令替换。
+decode_param() {
+  local LC_ALL=C rest=$1 prefix hex byte
+  [[ "$rest" != *[[:cntrl:]]* && "$rest" != *\\* ]] || return 1
+  while [[ "$rest" == *%* ]]; do
+    prefix=${rest%%\%*}
+    rest=${rest#*%}
+    hex=${rest:0:2}
+    [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]] || return 1
+    (( 16#$hex >= 32 && 16#$hex <= 126 && 16#$hex != 92 )) || return 1
+    printf -v byte "\\x$hex"
+    printf '%s%s' "$prefix" "$byte"
+    rest=${rest:2}
+  done
+  printf '%s' "$rest"
+}
+
 die() { echo "[mio-client] 错误: $*" >&2; exit 1; }
 
 stop_client() {
@@ -129,8 +146,14 @@ if [[ "${1:-}" == mio://* ]]; then
       public_key=*) [ -z "$key" ] || die "重复的 public_key"; key=${param#public_key=} ;;
     esac
   done
-  dest=$(printf '%b' "${dest//%/\\x}")
-  key=$(printf '%b' "${key//%/\\x}")
+  dest=$(decode_param "$dest") || die "dest 编码无效"
+  key=$(decode_param "$key") || die "公钥编码无效"
+  # 兼容标准 Base64 的 32 字节公钥，写入配置前转成无填充 Base64URL。
+  if [[ "$key" =~ ^[a-zA-Z0-9+/]{43}=?$ ]]; then
+    key=${key%=}
+    key=${key//+/-}
+    key=${key//\//_}
+  fi
   [[ "$dest" =~ ^[a-zA-Z0-9.-]+$ && "$key" =~ ^[a-zA-Z0-9_-]{43}$ ]] || die "dest 或公钥无效"
   cat > "$tmp/config" <<TOML
 [outbounds]

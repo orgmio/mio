@@ -90,6 +90,7 @@ func TestRecoveryBoundary(t *testing.T) {
 func TestLossProbeStopsOnCongestion(t *testing.T) {
 	c, _, in := newTestCore(50000)
 	c.phase = phaseActiveProbe
+	c.lossy = 2
 	c.hasRTT = true
 	c.minRTTUs = 50000
 	c.maxBW.reset(0, 10000)
