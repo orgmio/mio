@@ -21,19 +21,19 @@ const (
 )
 
 type coreState struct {
-	maxBW                                                    minmax
-	targetRate, roundBWHi, fastBaseBW, safeRate              uint32
-	minRTTUs, minRTTStampMs, candidateUs                     uint32
-	roundCnt, nextRTTDelivered, savedCwnd                    uint32
-	probeDelivered, measureDelivered, shrinkBW               uint32
-	phaseStartUs                                             uint64
-	roundDelivered, roundLosses, samples, elevated           uint32
-	phase                                                    phase
-	caStatePrev                                              caState
-	step, stallRounds, queued, candidates, waitRounds, lossy uint32
-	hasRTT, idleRestart, episodeCut, limited, restore        bool
-	probeActive, probeOK, draining, restricted, policer      bool
-	measuring, skim, skimDone, refDrained                    bool
+	maxBW                                                           minmax
+	targetRate, roundBWHi, fastBaseBW, safeRate                     uint32
+	minRTTUs, minRTTStampMs, candidateUs                            uint32
+	roundCnt, nextRTTDelivered, savedCwnd                           uint32
+	probeDelivered, measureDelivered, shrinkBW                      uint32
+	phaseStartUs                                                    uint64
+	roundDelivered, roundLosses, samples, elevated                  uint32
+	phase                                                           phase
+	caStatePrev                                                     caState
+	step, stallRounds, queued, candidates, waitRounds, lossy        uint32
+	startupGuard, hasRTT, idleRestart, episodeCut, limited, restore bool
+	probeActive, probeOK, draining, restricted, policer             bool
+	measuring, skim, skimDone, refDrained                           bool
 }
 
 // ackIn mirrors struct cubo_ack_in.

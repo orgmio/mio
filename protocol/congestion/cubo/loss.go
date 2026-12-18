@@ -20,7 +20,17 @@ func (c *coreState) undoCwnd(cwnd, prior uint32) uint32 {
 	return max(cwnd, prior, c.savedCwnd)
 }
 
-// Refill only on a sustained flat-delay recovery. Never compound the gain.
 func (c *coreState) canProbeLoss(in *ackIn) bool {
-	return in.caState == caRecovery && !in.ecnInRecovery && (c.lossy >= 2 || c.phase == phaseFastStart) && c.shrinkBW == 0 && c.queued == 0 && !in.isAppLimited && !in.isRwndLimited && in.ackedSacked > 0 && in.rsRTTUs > 0 && uint32(in.rsRTTUs) <= c.minRTTUs+c.minRTTUs/20
+	if in.caState != caRecovery || in.ecnInRecovery || c.shrinkBW != 0 || c.queued != 0 ||
+		in.isAppLimited || in.isRwndLimited || in.ackedSacked == 0 ||
+		in.rsRTTUs <= 0 || uint32(in.rsRTTUs) > c.minRTTUs+c.minRTTUs/20 {
+		return false
+	}
+	if c.phase == phaseFastStart || c.lossy >= 2 {
+		return true
+	}
+	// Refill one round earlier only for sparse loss on an uncongested path.
+	return c.phase == phaseActiveProbe && c.lossy > 0 && !c.policer &&
+		!c.restricted && !c.draining && in.srttUs > 0 &&
+		in.srttUs <= c.minRTTUs+c.minRTTUs/10 && 100*c.roundLosses <= c.bdpPkts(in.mss)
 }

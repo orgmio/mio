@@ -111,7 +111,14 @@ func (c *coreState) finishRound(in *ackIn) {
 		} else {
 			c.stallRounds++
 		}
-		if c.stallRounds >= 4 || loss || (c.queued >= 2 && c.stallRounds > 0) {
+		// A small, growing flight can cross 2% loss with just one or two packets.
+		// Allow one round at reduced gain to confirm continued growth.
+		guarded := c.startupGuard
+		c.startupGuard = loss && !guarded && c.stallRounds == 0 &&
+			c.roundLosses <= 2 && c.samples > 0 && c.elevated == 0 &&
+			!c.isShortRTT() && in.srttUs > 0 && in.srttUs <= c.minRTTUs+c.minRTTUs/10 &&
+			in.caState != caLoss && !in.ecnInRecovery
+		if (loss && !c.startupGuard) || c.stallRounds >= 4 || ((guarded || c.queued >= 2) && c.stallRounds > 0) {
 			c.phase = phaseDrain
 			c.phaseStartUs = in.nowUs
 		}

@@ -11,6 +11,9 @@ func (c *coreState) pace(p *params, in *ackIn) uint64 {
 	switch {
 	case c.phase == phaseFastStart:
 		gain = p.startupGain
+		if c.startupGuard {
+			gain = min(gain, startupRefillGain)
+		}
 	case c.phase == phaseDrain:
 		gain = 65536 / max(p.startupGain, 256)
 	case c.probeActive:
@@ -26,14 +29,14 @@ func (c *coreState) pace(p *params, in *ackIn) uint64 {
 	if c.canProbeLoss(in) {
 		base, gain = c.maxBW.get(), 320
 		if c.phase == phaseFastStart {
-			gain = 384
+			gain = min(p.startupGain, startupRefillGain)
 		}
 	} else if in.caState >= caCWR {
 		gain = min(gain, 256)
 	}
 	c.targetRate = scale(base, gain)
 	rate := bwToRateBps(base, gain, in.maxPacingRate)
-	if c.phase == phaseFastStart && in.caState < caCWR {
+	if c.phase == phaseFastStart && !c.startupGuard && in.caState < caCWR {
 		rate = max(rate, in.currentPacingRate)
 	}
 	if in.maxPacingRate > 0 {
@@ -75,7 +78,7 @@ func (c *coreState) updateCwnd(p *params, in *ackIn) uint32 {
 		}
 	default:
 		acked := in.ackedSacked
-		if c.phase == phaseFastStart && !c.isShortRTT() && bw > 0 && !in.isAppLimited && in.packetsInFlight >= cwnd/2 && !c.isAckQueued(in) && c.roundLosses == 0 && in.rsLosses == 0 && c.stallRounds == 0 {
+		if c.phase == phaseFastStart && !c.startupGuard && !c.isShortRTT() && bw > 0 && !in.isAppLimited && in.packetsInFlight >= cwnd/2 && !c.isAckQueued(in) && c.roundLosses == 0 && in.rsLosses == 0 && c.stallRounds == 0 {
 			acked += min(acked/2, u32Max-acked)
 		}
 		grown := cwnd + min(acked, u32Max-cwnd)

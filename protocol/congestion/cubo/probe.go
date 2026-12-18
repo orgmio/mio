@@ -72,7 +72,9 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 	}
 	if c.probeActive {
 		goal := scale(c.safeRate, c.probeGain(p))
-		if elapsed <= 2*r && int32(in.priorDelivered-c.probeDelivered) >= 0 && d > c.safeRate && 5*uint64(d-c.safeRate) >= 4*uint64(goal-c.safeRate) {
+		confirmed := elapsed <= 2*r &&
+			int32(in.priorDelivered-c.probeDelivered) >= 0 && d > c.safeRate && 5*uint64(d-c.safeRate) >= 4*uint64(goal-c.safeRate)
+		if confirmed {
 			c.probeOK = true
 		}
 		if elapsed < r || (elapsed < 2*r && !c.probeOK && in.packetsInFlight < rateToPkts(goal, c.minRTTUs, in.mss)) {
@@ -86,6 +88,13 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		}
 		c.probeActive, c.probeOK = false, false
 		if in.packetsInFlight <= bdp || (c.queued >= 2 && 100*uint64(d) >= 99*uint64(c.safeRate)) {
+			// Only fresh low-delay feedback may skip the cruise RTT.
+			// The next ACK starts a probe with a new delivery watermark.
+			if c.step > 0 && confirmed && c.roundLosses == 0 && !c.isShortRTT() &&
+				in.caState == caOpen && in.rsRTTUs > 0 && uint64(in.rsRTTUs) <= r+r/20 {
+				c.cruise(now, 0)
+				return
+			}
 			c.afterDrain(now)
 			if in.packetsInFlight <= bdp {
 				c.armMeasurement(in.delivered)
