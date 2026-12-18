@@ -360,7 +360,12 @@ func (c *coreState) advanceActiveProbe(p *params, in *ackIn) {
 		inc = max(inc, uint32(num/uint64(flightRef)))
 	} else {
 		if c.flatLoss == flatLossCooldown || (delayFlat && c.hasFlatLoss) {
-			gainDelta = 6 // policer-friendly micro-probe (~+2.3% per RTT)
+			gainDelta = 6
+			// A shallow rate dip failed to reduce loss. Scale the retry by RTT
+			// to avoid slow WAN recovery, capped at 9.4% per round.
+			if c.flatLoss == flatLossCooldown && delayFlat && in.caState < caLoss && !in.ecnInRecovery {
+				gainDelta = clamp(c.minRTTUs/5000, 6, 24)
+			}
 		}
 		num := (uint64(c.targetRate) * uint64(gainDelta) * uint64(acked)) >> gainShift
 		inc = uint32(num / uint64(flightRef))

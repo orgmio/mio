@@ -18,14 +18,19 @@ func TestSenderRecoversAfterCapacityDip(t *testing.T) {
 		{"finite_queue", 20 * time.Millisecond, 7 * time.Second},
 		{"burst", 0, 800 * time.Millisecond},
 	} {
-		t.Run(tc.name, func(t *testing.T) { simulateCapacityDip(t, tc.queueLimit, tc.lossUntil) })
+		t.Run(tc.name, func(t *testing.T) {
+			simulateCapacityDip(t, tc.queueLimit, tc.lossUntil, 50*time.Millisecond, 12*time.Millisecond, 8, 50)
+		})
 	}
 }
 
-func simulateCapacityDip(t *testing.T, queueLimit, lossUntil time.Duration) {
+func TestLossyWANRecovery(t *testing.T) {
+	simulateCapacityDip(t, 0, 7*time.Second, 120*time.Millisecond, 45*time.Millisecond, 4, 20)
+}
+
+func simulateCapacityDip(t *testing.T, queueLimit, lossUntil, rtt, ackDelay time.Duration, delayEvery, lossEvery congestion.PacketNumber) {
 	const (
 		mss        = 1250
-		rtt        = 50 * time.Millisecond
 		capMbps    = 310
 		capBps     = capMbps * 125_000
 		dip56Bps   = 56 * 125_000
@@ -61,7 +66,7 @@ func simulateCapacityDip(t *testing.T, queueLimit, lossUntil time.Duration) {
 			linkCap = dip56Bps
 		}
 
-		// Deliver ACKs/losses that arrived by `now` (with 12ms QUIC ack-delay jitter on every eighth packet).
+		// Deliver ACKs/losses that arrived by `now`.
 		var acked []congestion.AckedPacketInfo
 		var lost []congestion.LostPacketInfo
 		remaining := pipe[:0]
@@ -94,8 +99,8 @@ func simulateCapacityDip(t *testing.T, queueLimit, lossUntil time.Duration) {
 			// quic-go passes bytesInFlight AFTER adding packet size.
 			s.OnPacketSent(now, inFlight, pn, mss, true)
 
-			// Deterministic 2% link loss, independent of queue overflow.
-			drop := elapsed >= 580*time.Millisecond && elapsed < lossUntil && pn%50 == 0
+			// Deterministic link loss, independent of queue overflow.
+			drop := elapsed >= 580*time.Millisecond && elapsed < lossUntil && pn%lossEvery == 0
 			txDur := time.Duration(uint64(mss) * uint64(time.Second) / linkCap)
 			if freeAt.Before(now) {
 				freeAt = now
@@ -114,8 +119,8 @@ func simulateCapacityDip(t *testing.T, queueLimit, lossUntil time.Duration) {
 				peakQueue = max(peakQueue, freeAt.Sub(now))
 			}
 			jitter := time.Duration(0)
-			if pn%8 == 0 {
-				jitter = 12 * time.Millisecond
+			if pn%delayEvery == 0 {
+				jitter = ackDelay
 			}
 			pipe = append(pipe, inflightPkt{pn: pn, deliver: freeAt.Add(rtt + jitter), lost: drop})
 		}

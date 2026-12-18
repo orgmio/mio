@@ -45,7 +45,9 @@ func (c *coreState) checkFastStartDone(p *params, in *ackIn) {
 		in.srttUs-c.minRTTUs > 35000
 
 	plateau := false
-	if curBW > 0 && !in.isAppLimited {
+	// Sparse control exchanges do not establish a bandwidth plateau.
+	loaded := in.isCwndLimited || uint64(in.packetsInFlight)+uint64(c.roundDelivered) >= minCwndPackets
+	if curBW > 0 && !in.isAppLimited && (loaded || c.isAckQueued(in) || c.roundLosses > 0) {
 		thresh := (uint64(c.fastBaseBW) * 5) >> 2
 		if uint64(curBW) >= thresh {
 			c.fastBaseBW = curBW

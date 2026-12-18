@@ -142,3 +142,30 @@ func TestECNStopsLossProbeWithinRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestStartupAfterSparseRequests(t *testing.T) {
+	const mss = 1250
+	const rtt = 120 * time.Millisecond
+	s := NewSender(mss)
+	now := monotime.Now()
+	for pn := congestion.PacketNumber(1); pn <= 10; pn++ {
+		s.OnPacketSent(now, 300, pn, 300, true)
+		now = now.Add(rtt)
+		s.OnCongestionEventEx(300, now, []congestion.AckedPacketInfo{{PacketNumber: pn, BytesAcked: 300, ReceivedTime: now}}, nil)
+		now = now.Add(rtt)
+	}
+	t.Logf("phase=%v cwnd=%d pacing=%d B/s", s.core.phase, s.cwnd, s.pacerRateBps())
+	if s.core.phase != phaseFastStart || s.core.fastBaseBW != 0 || s.pacerRateBps() < initialCwndPackets*mss*1000/120 {
+		t.Fatal("small control requests exhausted startup before bulk transfer")
+	}
+
+	window := s.GetCongestionWindow()
+	for flight, pn := congestion.ByteCount(mss), congestion.PacketNumber(11); flight <= window; flight, pn = flight+mss, pn+1 {
+		s.OnPacketSent(now, flight, pn, mss, true)
+	}
+	now = now.Add(rtt)
+	s.OnCongestionEventEx(window, now, []congestion.AckedPacketInfo{{PacketNumber: 11, BytesAcked: mss, ReceivedTime: now}}, nil)
+	if s.core.fastBaseBW == 0 {
+		t.Fatal("full window did not establish the startup bandwidth baseline")
+	}
+}

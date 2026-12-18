@@ -54,7 +54,11 @@ func (c *coreState) updatePacingRate(p *params, in *ackIn, newCwnd uint32) uint6
 		cwndRate := cwndToRateBps(newCwnd, in.mss, ref, gain, in.maxPacingRate)
 		// Prevent unbacked cwnd growth from pushing pacing 10x past capacity.
 		if maxBW > 0 && c.roundCnt >= 2 && bwRate > 0 {
-			cwndRate = min(cwndRate, bwRate<<1)
+			limit := bwRate << 1
+			if c.fastBaseBW == 0 && !c.isAckQueued(in) && in.caState < caCWR {
+				limit = max(limit, cwndToRateBps(min(newCwnd, c.savedCwnd), in.mss, ref, gain, in.maxPacingRate))
+			}
+			cwndRate = min(cwndRate, limit)
 		}
 		rate = max(bwRate, cwndRate)
 		if in.currentPacingRate > rate && (maxBW == 0 || c.roundCnt < 2) {

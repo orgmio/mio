@@ -100,7 +100,7 @@ jobs:
           body: |
             # 📝 更新日志
             - 修复和改进。
-            - 修改了自动探测算法，现在在QUIC和TCP之间切换更智能。
+            - 现在速度更快。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
