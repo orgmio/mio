@@ -162,6 +162,8 @@ func (c *coreState) runBandwidthProbe(p *params, in *ackIn, feedbackOK, hold boo
 		g := probeSteps[step]
 		if hold {
 			g = 2
+		} else if c.minRTTUs < 80000 || in.caState != caOpen || c.roundLosses != 0 || c.isAckQueued(in) {
+			g = min(g, 8)
 		}
 		pg := max(p.probeGain, gainUnit+1)
 		gain := min(g, uint32(((uint64(pg-gainUnit)*100)+255)>>gainShift))

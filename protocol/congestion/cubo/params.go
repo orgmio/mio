@@ -34,12 +34,11 @@ const (
 	plateauHoldMs      = uint32(1000)
 	shortRTTUs         = uint32(2000)
 	shortRTTLossCapPct = uint32(103)
-	maxProbeStepIndex  = 2
-	probeStepsLen      = 3
+	maxProbeStepIndex  = uint32(len(probeSteps) - 1)
 	fallbackMSS        = uint32(1200)
 )
 
-var probeSteps = [probeStepsLen]uint32{2, 4, 8}
+var probeSteps = [...]uint32{2, 4, 8, 16}
 
 // params mirrors struct cubo_params.
 type params struct {

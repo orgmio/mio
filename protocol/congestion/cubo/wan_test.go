@@ -117,3 +117,31 @@ func TestPlateauReprobe(t *testing.T) {
 		})
 	}
 }
+
+func TestWANProbeGain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rtt, losses uint32
+		state       caState
+		hold        bool
+		want        uint32
+	}{
+		{"clean", 120000, 0, caOpen, false, 11600},
+		{"shorter", 79999, 0, caOpen, false, 10800},
+		{"loss", 120000, 1, caOpen, false, 10800},
+		{"recovery", 120000, 0, caRecovery, false, 10800},
+		{"hold", 120000, 0, caOpen, true, 10200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, p, in := newTestCore(tc.rtt)
+			c.phase = phaseActiveProbe
+			c.minRTTUs, c.hasRTT = tc.rtt, true
+			c.targetRate, c.probeStep = 10000, maxProbeStepIndex
+			c.roundLosses, in.caState = tc.losses, tc.state
+			c.runBandwidthProbe(&p, &in, true, tc.hold)
+			if c.targetRate != tc.want {
+				t.Fatalf("target %d, want %d", c.targetRate, tc.want)
+			}
+		})
+	}
+}
