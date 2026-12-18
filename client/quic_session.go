@@ -20,6 +20,7 @@ type quicSession struct {
 	mux       *protocol.DatagramMux
 	closeOnce sync.Once
 	early     earlySupport
+	degraded  bool // guarded by Dialer.mu
 }
 
 func (s *quicSession) Close() {
@@ -80,6 +81,7 @@ func (d *Dialer) connectQUIC(attempt *quicDialAttempt) {
 		attempt.session = session
 		d.retryDelay = 0
 		if d.transport == config.TransportAuto {
+			go d.monitorQUIC(session)
 			context.AfterFunc(session.conn.Context(), func() { d.quicFailed(session) })
 			slog.Info("outbound/mio: transport selected", "transport", "QUIC")
 		}

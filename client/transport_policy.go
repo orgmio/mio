@@ -19,7 +19,7 @@ func nextRetryDelay(previous time.Duration) time.Duration {
 	return min(previous*3, 5*time.Minute)
 }
 
-func (d *Dialer) openQUIC(ctx context.Context, session *quicSession, request protocol.StreamRequest) (net.Conn, error) {
+func (d *Dialer) openQUIC(ctx context.Context, session *quicSession, request protocol.StreamRequest) (net.Conn, *protocol.DatagramMux, error) {
 	if d.early.Load() {
 		session.early.probe(session.conn.Context(), session.dialStream)
 	}
@@ -27,47 +27,49 @@ func (d *Dialer) openQUIC(ctx context.Context, session *quicSession, request pro
 	stream, err := session.conn.OpenStreamSync(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		d.quicFailed(session)
-		return d.tcp.dial(ctx, request, d.early.Load())
+		conn, err := d.tcp.dial(ctx, request, d.early.Load())
+		return conn, nil, err
 	}
 	conn, err := session.requestOnStream(ctx, stream, request, false)
 	if err != nil && session.conn.Context().Err() != nil {
 		d.quicFailed(session)
 	}
-	return conn, err
+	return conn, session.mux, err
 }
 
 // startOnTCP establishes a TCP session first, triggers background QUIC upgrade
 // probing once TCP is ready, and only falls back to waiting on QUIC if TCP fails.
-func (d *Dialer) startOnTCP(ctx context.Context, request protocol.StreamRequest) (net.Conn, error) {
+func (d *Dialer) startOnTCP(ctx context.Context, request protocol.StreamRequest) (net.Conn, *protocol.DatagramMux, error) {
 	if _, err := d.tcp.session(ctx); err != nil {
 		if ctx.Err() != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		attempt := d.startProbe()
+		attempt := d.startProbe(true)
 		if attempt == nil {
-			return nil, err
+			return nil, nil, err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		case <-attempt.done:
 			if attempt.err != nil {
-				return nil, errors.Join(err, attempt.err)
+				return nil, nil, errors.Join(err, attempt.err)
 			}
 			return d.openQUIC(ctx, attempt.session, request)
 		}
 	}
-	d.startProbe()
-	return d.tcp.dial(ctx, request, d.early.Load())
+	d.startProbe(false)
+	conn, err := d.tcp.dial(ctx, request, d.early.Load())
+	return conn, nil, err
 }
 
-func (d *Dialer) startProbe() *quicDialAttempt {
+func (d *Dialer) startProbe(wait bool) *quicDialAttempt {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.retryTimer != nil || d.ctx.Err() != nil {
+	if d.retryTimer != nil || d.ctx.Err() != nil || (!wait && d.quic != nil) {
 		return nil
 	}
 	return d.startQUICLocked()
@@ -110,6 +112,9 @@ func (d *Dialer) selectedQUIC() *quicSession {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.quic != nil && d.quic.degraded {
+		return nil
+	}
 	return d.quic
 }
 
@@ -141,12 +146,7 @@ func (d *Dialer) dialWithMux(ctx context.Context, request protocol.StreamRequest
 	}
 
 	if session := d.selectedQUIC(); session != nil {
-		conn, err := d.openQUIC(ctx, session, request)
-		if err != nil {
-			return nil, nil, err
-		}
-		return conn, session.mux, nil
+		return d.openQUIC(ctx, session, request)
 	}
-	conn, err := d.startOnTCP(ctx, request)
-	return conn, nil, err
+	return d.startOnTCP(ctx, request)
 }

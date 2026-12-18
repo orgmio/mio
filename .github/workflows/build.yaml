@@ -37,9 +37,12 @@ jobs:
             dickname: "darwin-arm64v9.4"
           - tag: "GOOS=darwin GOARCH=arm64 GOARM64=v8.5,crypto"
             dickname: "darwin-arm64v8.5"
+          - tag: "CGO_ENABLED=1 GOOS=windows GOAMD64=v1 CC=x86_64-w64-mingw32-gcc"
+            dickname: "windows-amd64v1-gcc.exe"
+            wincgo: true
           - tag: "CGO_ENABLED=1 GOOS=windows GOAMD64=v4 CC=x86_64-w64-mingw32-gcc"
-            dickname: "windows-amd64v4.exe"
-
+            dickname: "windows-amd64v4-gcc.exe"
+            wincgo: true
     steps:
       - name: Checkout
         uses: actions/checkout@main
@@ -57,7 +60,7 @@ jobs:
           cache: false
 
       - name: Set up windows cgo
-        if: matrix.dickname == 'windows-amd64v4.exe'
+        if: matrix.wincgo == true
         run: |
           sudo apt-get update
           sudo apt-get install gcc-mingw-w64-x86-64

@@ -15,19 +15,25 @@ const (
 	probeEarlyTCP = 2
 	addrDomain    = 3
 	addrIPv6      = 4
+	probeDownload = 5
+	ProbeSize     = 512 << 10
 
 	replyOK   byte = 0
 	replyFail byte = 1
 )
 
-// StreamRequest 表示连接 TCP 目标、建立 UDP 关联或探测是否支持提前发送 TCP 数据的请求。
+// StreamRequest 表示连接 TCP 目标、建立 UDP 关联或内部探测的请求。
 type StreamRequest struct {
 	Target        string
 	UDPAssociate  bool
 	ProbeEarlyTCP bool
+	ProbeDownload bool
 }
 
 func (r StreamRequest) Write(w io.Writer) error {
+	if r.ProbeDownload {
+		return writeAll(w, []byte{probeDownload})
+	}
 	if r.ProbeEarlyTCP {
 		return writeAll(w, []byte{probeEarlyTCP})
 	}
@@ -44,6 +50,9 @@ func ReadStreamRequest(r io.Reader) (StreamRequest, error) {
 	}
 	if kind[0] == udpAssociate {
 		return StreamRequest{UDPAssociate: true}, nil
+	}
+	if kind[0] == probeDownload {
+		return StreamRequest{ProbeDownload: true}, nil
 	}
 	if kind[0] == probeEarlyTCP {
 		return StreamRequest{ProbeEarlyTCP: true}, nil

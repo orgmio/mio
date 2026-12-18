@@ -31,6 +31,22 @@ func (s *Server) proxyWithMux(ctx context.Context, conn net.Conn, mux *protocol.
 	if p, ok := conn.(interface{ SetNextPadding(int, int) }); ok {
 		p.SetNextPadding(16, 512)
 	}
+	if request.ProbeDownload {
+		conn.SetDeadline(time.Now().Add(6 * time.Second))
+		if protocol.WriteReply(conn, true) != nil {
+			return
+		}
+		var start [1]byte
+		if _, err := io.ReadFull(conn, start[:]); err == nil && start[0] == 1 {
+			var block [16 << 10]byte
+			for sent := 0; sent < protocol.ProbeSize; sent += len(block) {
+				if _, err := conn.Write(block[:]); err != nil {
+					return
+				}
+			}
+		}
+		return
+	}
 	if request.ProbeEarlyTCP {
 		protocol.WriteReply(conn, true)
 		return
