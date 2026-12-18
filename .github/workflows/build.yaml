@@ -98,8 +98,9 @@ jobs:
           tag_name: v${{ steps.get_version.outputs.version }}
           files: mio-${{ matrix.dickname }}
           body: |
-            # 📝 Release Notes
-            - Fixes and improvements.
+            # 📝 更新日志
+            - 修复和改进。
+            - 修改了自动探测算法，现在在QUIC和TCP之间切换更智能。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
