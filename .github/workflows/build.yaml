@@ -37,8 +37,17 @@ jobs:
             dickname: "darwin-arm64v9.4"
           - tag: "GOOS=darwin GOARCH=arm64 GOARM64=v8.5,crypto"
             dickname: "darwin-arm64v8.5"
+          - tag: "GOOS=windows"
+            dickname: "windows-amd64.exe"
+            wincgo: true
           - tag: "CGO_ENABLED=1 GOOS=windows GOAMD64=v1 CC=x86_64-w64-mingw32-gcc"
             dickname: "windows-amd64v1-gcc.exe"
+            wincgo: true
+          - tag: "CGO_ENABLED=1 GOOS=windows GOAMD64=v2 CC=x86_64-w64-mingw32-gcc"
+            dickname: "windows-amd64v2-gcc.exe"
+            wincgo: true
+          - tag: "CGO_ENABLED=1 GOOS=windows GOAMD64=v3 CC=x86_64-w64-mingw32-gcc"
+            dickname: "windows-amd64v3-gcc.exe"
             wincgo: true
           - tag: "CGO_ENABLED=1 GOOS=windows GOAMD64=v4 CC=x86_64-w64-mingw32-gcc"
             dickname: "windows-amd64v4-gcc.exe"
