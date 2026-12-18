@@ -9,6 +9,9 @@
 *.dylib
 mio*
 
+# Fix scripts been ignored by the above rule
+!docs/scripts/mio-*.sh
+
 # Test binary, built with `go test -c`
 *.test
 

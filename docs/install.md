@@ -2,6 +2,48 @@
 
 此章节讲解如何安装mio。
 
+## 一键脚本
+
+由社区贡献者<https://github.com/gtang8>提供的一键安装脚本现已可用！
+
+现在走GitHub RAW，如果我未来嫌它速度慢我会二次镜像到我自己的`r2.867678.xyz`。
+
+三个脚本使用 Bash、curl、awk 和系统提供的 `sha256sum` 或 `shasum`。下载二进制时，脚本会读取 GitHub Release 的 SHA-256 并校验文件。若发布页缺少摘要或 GitHub API 限流，脚本会停止安装。
+
+### VPS 装服务端
+
+在 Debian 或 Ubuntu 上以 root 运行。需要 `ss`（iproute2）和 `flock`（util-linux）。systemd 和 Docker 任选一种。
+
+**systemd**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-install.sh -o mio-install.sh && bash mio-install.sh
+```
+
+**Docker**
+
+先安装并启动 Docker。默认使用 Alpine，设置 `MIO_IMAGE` 可指定镜像标签或摘要。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-docker.sh -o mio-docker.sh && bash mio-docker.sh
+```
+
+首次安装可设置 `MIO_PORT` 和 `MIO_DEST`。请在云防火墙放行对应的 TCP 和 UDP 端口。脚本会尝试配置已启用的 UFW，不修改系统的 UDP 缓冲区设置。
+
+- 再次运行同一个脚本会保留配置并升级。读取已有配置需要下载的 Mio 支持 `mio node-info -c config.toml`，该命令输出监听端口、目标主机和公钥。旧版本缺少此命令时，脚本会在替换服务前停止。设置 `MIO_REGEN=1` 会备份原配置并重新生成密钥，需要重新分发链接。
+- 接管旧安装前请先备份，确认配置、二进制和同名服务或容器都属于该节点，再设置 `MIO_ADOPT=1`。systemd 使用 `/etc/mio` 和 `/usr/bin/mio`，Docker 使用 `/opt/mio` 和容器 `mio`。
+- 给原脚本传入 `uninstall` 会删除受管程序、配置和密钥。备份、系统账户及防火墙规则会保留。
+
+### 终端连节点
+
+用服务端输出的完整链接替换示例。若自动获取公网地址失败，请手动替换链接中的服务器 IP。分享链接包含访问凭据，请妥善保存。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-client.sh -o mio-client.sh && bash mio-client.sh 'mio://...'
+```
+
+首次连接可用 `MIO_SOCKS_PORT` 指定本地端口。之后用 `bash mio-client.sh test` 验证已配置端口的出口，`stop` 停止客户端，`uninstall` 删除受管客户端文件。出口验证失败时脚本会返回非零状态，已启动的客户端会保留，便于查看 `~/.mio/mio.log`。
+
 ## 下载二进制文件
 
 mio基于Go语言编写，所以产物是一个二进制文件。
@@ -28,12 +70,12 @@ LibC的话虽然mio不包含任何C语言代码，但是DNS解析部分仍旧需
 
 ### 对于systemd系统
 
-首先要创建一个叫做mio的用户和把`/etc/mio`目录交给这个用户。
+创建服务账户，并让它可以读取由 root 管理的配置。
 
 ```bash
-mkdir -p /etc/mio/
-useradd -rs /sbin/nologin mio
-chown -R mio:mio /etc/mio/
+id -u mio >/dev/null 2>&1 || useradd --system --user-group --shell /usr/sbin/nologin mio
+install -d -o root -g mio -m 0750 /etc/mio
+install -o root -g mio -m 0640 ./config.toml /etc/mio/config.toml
 ```
 
 下面的内容应该出现在`/usr/lib/systemd/system/mio.service`文件中。
@@ -45,12 +87,12 @@ Documentation=https://github.com/orgmio/mio/tree/main/docs
 After=network.target nss-lookup.target network-online.target
 
 [Service]
-CPUSchedulingPolicy=rr
-CPUSchedulingPriority=99
 User=mio
+Group=mio
+NoNewPrivileges=yes
 StateDirectory=mio
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=/usr/bin/mio run -c /etc/mio/config.toml
 Restart=on-failure
 RestartSec=10s
