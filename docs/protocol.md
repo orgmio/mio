@@ -68,12 +68,10 @@ record = header ‖ AEAD-Seal(key, nonce, plaintext, ad = header)
   与 Chrome 在 HTTP/2 连接开头发出的第一条记录（连接前言、SETTINGS 和 WINDOW_UPDATE）一样长（Chromium 157 实测）；紧随其后的份额记录则处在浏览器第一个请求的位置上。
 
 服务端取得 ServerHello 的 random 和首个 ClientHello 的 X25519 份额后，用 `S` 和 `E_pub` 算出 `shared`。
-服务端必须检查随后来自客户端的前 8 条 Application Data 记录，直到认证成功。外层类型为 Application Data
-的 TLS 1.3 加密握手记录也计入这 8 条。能用认证 nonce 解密且明文长度不超过 256 字节即为认证通过。
+服务端持续检查来自客户端的 Application Data 记录，直到认证成功或连接结束。能用认证 nonce 解密且明文长度不超过 256 字节即为认证通过。
 出现 HelloRetryRequest 时，`E_pub` 仍取首个 ClientHello 的份额，且服务端必须忽略 HelloRetryRequest 自身的特殊固定 random（`SHA-256("HelloRetryRequest")`），只采用真实 ServerHello 的 random。
 
-认证未通过的记录必须原样转发给伪装站。若缺少所需的握手参数，或检查完 8 条记录仍未通过，
-服务端继续原样转发且停止尝试认证。认证通过后，服务端必须消费认证记录，停止转发并关闭到
+认证前，服务端将普通字节、缺少握手参数或认证失败的记录原样转发给伪装站，继续识别后续记录。认证通过后，服务端必须消费认证记录，停止转发并关闭到
 `dest` 的连接。下一条记录必须是能用份额 nonce 解密的 Application Data 记录（记录体长度不超过 `MaxBody` 即 16640 字节），明文不得短于
 1216 字节。参考客户端在 `client_share` 后附加 0–255 字节随机填充；服务端只取前 1216 字节作为 `client_share` 并忽略后续字节。参考实现等待份额的时限为 10 秒，超时、记录无效或份额无效时
 服务端必须关闭连接。
@@ -202,7 +200,8 @@ random     = nonce ‖ HMAC-SHA256(marker_key, nonce ‖ minute)[:16]
 
 服务端按 [RFC 9001 §5.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.2) 处理 Initial，取出 random，
 并以本地当前分钟及其前后各一分钟重算标签。服务端必须拒绝重复使用的 nonce，并把接受的 nonce 至少保留 5 分钟（参考实现将重放缓存上限设为 65536 条，满容时先清理过期项，仍满则拒绝新标记）。
-无有效标记、含重复 nonce 或不能识别为 mio Initial 的新流量进入伪装站的 UDP 回落路径。
+服务端按源 IP 和端口分流。在首次接受有效标记之前，服务端逐包检查，将无有效标记、含重复 nonce 或握手数据不完整的数据报立即转发给 `dest`。同一来源的后续数据报仍可通过标记校验。
+一旦接受有效标记，服务端关闭该来源的 UDP 回落连接，将当前数据报及此后同一来源的全部数据报交给 QUIC 处理，直至分流状态过期。此阶段分流层不再检查标记。
 
 ### 握手与认证
 
@@ -286,7 +285,7 @@ request = atyp(1) ‖ address ‖ port(2)
 ## UDP 转发扩展
 
 客户端在新代理流上发送单字节 `00` 来建立一个 UDP 关联。服务端支持该扩展时，回复单字节
-`00` 表示关联已就绪。拒绝时也许返回非零应答后结束流。旧服务端会把 `00` 当作未知地址类型并结束流。
+`00` 表示关联已就绪。拒绝时也许返回非零应答后结束流。
 客户端必须收到 `00` 应答才可发送数据报。拒绝或无应答时只结束该关联。TCP 目标请求的格式保持不变。
 
 一个关联可以访问多个目标。根据外层传输路径不同，数据报有两种承载方式：
@@ -328,11 +327,12 @@ datagram = length(2) ‖ atyp(1) ‖ address ‖ port(2) ‖ payload
 收到非法长度或流在消息中途结束时必须终止关联。地址格式非法或目标无法转发时，接收方丢弃该条数据报，
 仍可继续处理同一关联的其他数据报。任一方向关闭代理流即结束关联，服务端释放对应的 UDP 套接字。
 参考服务端对每个关联最多保留 64 个目标套接字，空闲约 60 秒后回收。超过上限时，新目标的数据报会被丢弃。
+不同目标可并行解析和拨号。拨号期间每个目标最多暂存 32 个待发送数据报，每个关联最多暂存 1 MiB 负载。超过限制的包会被丢弃。
 
 参考客户端设为 `[outbounds].socks5_udp = true` 时，通过
 [SOCKS5 UDP ASSOCIATE](https://www.rfc-editor.org/rfc/rfc1928.html#section-7) 提供该功能。
 关闭 SOCKS5 的 TCP 控制连接会结束关联。参考客户端仅接受来自控制连接对端 IP 的数据报，
-按请求提供的端口或首条有效数据报的源端口绑定，并丢弃 SOCKS5 分片（`FRAG` 非零）。
+按请求提供的端口或首条有效数据报的源端口绑定，并丢弃 SOCKS5 分片（`FRAG` 非零）。双向均无活动 5 秒后关闭关联。
 
 QUIC 路径下内层 UDP 直接映射为不可靠、无序的 QUIC `DATAGRAM` 帧，避免队头阻塞并降低延迟抖动；仅在回退到 TCP 路径时，才将其封装在可靠有序流上以保证连通性。
 
@@ -348,17 +348,21 @@ import "github.com/orgmio/mio/protocol"
 | ------------------------------------------------------------- | ----------------------------------------------------- |
 | `DialSession(ctx, Peer)` / `Session.Dial(ctx, target)`        | 客户端 TCP 路径：建立一条连接，在其上打开多个代理连接 |
 | `Handshake(ctx, conn, Peer)`                                  | 只做客户端握手，返回 `*Session`                       |
-| `VerifyAuth` / `Accept`                                       | 服务端认证与握手，`Accept` 返回 `*Session`            |
+| `AuthVerifier.Verify` / `Accept`                                       | 服务端认证与握手，`Accept` 返回 `*Session`            |
 | `GenerateKeyPair` / `ParsePrivateKey` / `ParsePublicKey`      | 密钥生成与解析                                        |
 | `Session`                                                     | 记录层与流（`Open` / `Accept`）                       |
 | `DeriveKeys`                                                  | 密钥派生                                              |
-| `WriteRequest` / `ReadRequest` / `WriteReply` / `ReadReply`   | 请求格式                                              |
+| `WriteRequest` / `WriteReply` / `ReadReply`   | 请求格式                                              |
 | `StreamRequest` / `ReadStreamRequest` / `Session.DialRequest` | 打开 TCP 请求或 UDP 关联                              |
-| `WriteDatagram` / `ReadDatagram` / `ParseDatagram`            | UDP 关联的流式数据报格式（TCP 回退路径）              |
+| `WriteDatagramInPlace` / `ReadDatagram` / `SplitDatagram`            | UDP 关联的流式数据报格式（TCP 回退路径）              |
 | `DatagramMux`                                                 | QUIC 路径下基于 `assocID` 的无序数据报多路复用器      |
 | `client.Dialer.ListenUDP`                                     | 为透明代理提供以 IP 地址收发数据报的 UDP 关联         |
 | `protocol/quicauth`                                           | 标记、重放缓存与认证（`ClientAuth` / `ServerAuth`）   |
 | `Version`                                                     | Go 参考实现报告的协议版本                             |
+
+发送 UDP 数据报时，调用方在地址头前预留 `protocol.DatagramPrefix`（4 字节）可写空间。
+`WriteDatagramInPlace` 使用其中最后两字节写入 TCP 数据报长度，`DatagramMux.SendInPlace` 写入四字节关联编号。
+`SplitDatagram` 接收去掉前缀后的数据，返回共享输入缓冲的地址头和负载。
 
 `protocol` 与 `protocol/quicauth` 不依赖 quic-go；只有引用 `protocol/congestion`、`client` 或 `server` 包时才需要 quic-go，而且这时需要在自己的 `go.mod` 里加上与 mio 相同的 `replace`：
 

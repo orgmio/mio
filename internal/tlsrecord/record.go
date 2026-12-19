@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
 )
 
 const (
@@ -34,19 +35,21 @@ var ErrAuthenticated = errors.New("authenticated")
 type Action int
 
 const (
-	Forward     Action = iota // 转发这条记录，继续检查后面的记录
-	Claim                     // 吞掉这条记录，以 ErrAuthenticated 结束
-	Passthrough               // 转发这条记录，之后不再解析，原样转发剩余内容
+	Forward        Action = iota // 转发这条记录，继续检查后面的记录
+	Claim                        // 吞掉这条记录，以 ErrAuthenticated 结束
+	ForwardRecords               // 转发这条记录，随后仅转发完整记录，不再检查内容
 )
 
 // ValidHeader 判断 5 字节记录头是否像一条 TLS 记录。
 func ValidHeader(header []byte) bool {
-	if len(header) < HeaderSize {
-		return false
-	}
-	return header[0] >= 0x14 && header[0] <= TypeAppData &&
-		header[1] == 0x03 && header[2] >= 0x01 && header[2] <= 0x04 &&
-		int(binary.BigEndian.Uint16(header[3:HeaderSize])) <= MaxBody
+	return len(header) >= HeaderSize && validPrefix(header)
+}
+
+func validPrefix(h []byte) bool {
+	return (len(h) < 1 || h[0] >= 0x14 && h[0] <= TypeAppData) &&
+		(len(h) < 2 || h[1] == 3) && (len(h) < 3 || h[2] >= 1 && h[2] <= 4) &&
+		(len(h) < 4 || int(h[3])<<8 <= MaxBody) &&
+		(len(h) < HeaderSize || int(binary.BigEndian.Uint16(h[3:])) <= MaxBody)
 }
 
 // CleanEOF 判断 CopyRecords 的返回值是否表示 src 正常结束（对端发了 FIN），而不是读写出错。
@@ -54,46 +57,109 @@ func CleanEOF(err error) bool {
 	return err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// CopyRecords 按 TLS 记录从 src 转发到 dst，每条记录交给 inspect 决定如何处置。
-// 一旦数据不像 TLS，就停止解析并原样转发剩余内容。src 正常结束时，已读到的不完整记录也会照样转发。
-func CopyRecords(dst io.Writer, src *bufio.Reader, inspect func(header, body []byte) Action) error {
+// CopyRecords 转发普通字节并检查每条完整 TLS 记录。partial 只在等待残缺记录时启用读超时。
+func CopyRecords(dst io.Writer, src *bufio.Reader, partial func(bool), inspect func(header, body []byte) Action) error {
 	buf := make([]byte, HeaderSize+MaxBody)
-	header := buf[:HeaderSize]
+records:
 	for {
-		if n, err := io.ReadFull(src, header); err != nil {
-			// 只有 src 正常结束时才转发残缺的部分；本端主动关闭 src 时（例如认证成功后）残缺记录必须丢掉，
-			// 否则对端会被半条记录带偏，后面的记录全部错位。
-			if n > 0 && CleanEOF(err) {
-				dst.Write(header[:n])
-			}
+		if _, err := src.Peek(1); err != nil {
 			return err
 		}
-		if !ValidHeader(header) {
-			if _, err := dst.Write(header); err != nil {
+		// 批量跳过非 TLS 字节，保留可能跨越两次读取的记录头。
+		data, _ := src.Peek(src.Buffered())
+		skip := 0
+		for skip < len(data) && !validPrefix(data[skip:]) {
+			skip++
+		}
+		if skip > 0 {
+			if _, err := dst.Write(data[:skip]); err != nil {
 				return err
 			}
-			_, err := io.Copy(dst, src)
-			return err
+			src.Discard(skip)
+			continue
 		}
-		length := int(binary.BigEndian.Uint16(header[3:]))
-
-		record := buf[:HeaderSize+length]
-		n, err := io.ReadFull(src, record[HeaderSize:])
-		if err != nil {
-			if CleanEOF(err) {
-				dst.Write(record[:HeaderSize+n])
+		waiting := len(data) < HeaderSize
+		if waiting {
+			partial(true)
+		}
+		// 逐字节确认残缺记录头，避免非 TLS 短请求一直等待。
+		for len(data) < HeaderSize && validPrefix(data) {
+			next, err := src.Peek(len(data) + 1)
+			data = next
+			if err != nil {
+				partial(false)
+				if !CleanEOF(err) && !errors.Is(err, os.ErrDeadlineExceeded) {
+					return err
+				}
+				if _, writeErr := dst.Write(data); writeErr != nil {
+					return writeErr
+				}
+				src.Discard(len(data))
+				if CleanEOF(err) {
+					return err
+				}
+				continue records
 			}
-			return err
 		}
-		action := inspect(header, record[HeaderSize:])
+		if !ValidHeader(data) {
+			if waiting {
+				partial(false)
+			}
+			continue
+		}
+		size := HeaderSize + int(binary.BigEndian.Uint16(data[3:]))
+		if !waiting && src.Buffered() < size {
+			partial(true)
+			waiting = true
+		}
+		record := buf[:size]
+		n, err := io.ReadFull(src, record)
+		if waiting {
+			partial(false)
+		}
+		if err != nil {
+			// 认证接管主动关闭真站连接时，不向客户端发残缺记录。
+			if !CleanEOF(err) && !errors.Is(err, os.ErrDeadlineExceeded) {
+				return err
+			}
+			if _, writeErr := dst.Write(record[:n]); writeErr != nil {
+				return writeErr
+			}
+			if CleanEOF(err) {
+				return err
+			}
+			continue
+		}
+		action := inspect(record[:HeaderSize], record[HeaderSize:])
 		if action == Claim {
 			return ErrAuthenticated
 		}
 		if _, err := dst.Write(record); err != nil {
 			return err
 		}
-		if action == Passthrough {
-			_, err := io.Copy(dst, src)
+		if action == ForwardRecords {
+			return forwardRecords(dst, src, buf)
+		}
+	}
+}
+
+// forwardRecords 用于真实 ServerHello 之后。整条记录到齐才写出，接管时丢弃
+// 尚未读完的记录，避免客户端把 Ready 帧当成真站记录的剩余内容。
+// 等待分段期间由外层双向空闲计时器回收连接。
+func forwardRecords(dst io.Writer, src io.Reader, buf []byte) error {
+	header := buf[:HeaderSize]
+	for {
+		if _, err := io.ReadFull(src, header); err != nil {
+			return err
+		}
+		if !ValidHeader(header) {
+			return errors.New("invalid TLS record after ServerHello")
+		}
+		size := HeaderSize + int(binary.BigEndian.Uint16(header[3:]))
+		if _, err := io.ReadFull(src, buf[HeaderSize:size]); err != nil {
+			return err
+		}
+		if _, err := dst.Write(buf[:size]); err != nil {
 			return err
 		}
 	}

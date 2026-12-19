@@ -8,24 +8,12 @@ func nowMs(nowUs uint64) uint32 {
 	return ms
 }
 
-func deadlineMs(now, delta uint32) uint32 {
-	d := now + delta
-	if d == 0 {
-		return 1
-	}
-	return d
-}
-
 func safeMSS(mss uint32) uint32 {
 	if mss > 0 {
 		return mss
 	}
 	return fallbackMSS
 }
-
-func clamp[T uint32 | uint64](v, lo, hi T) T { return min(max(v, lo), hi) }
-
-func satU16(v uint32) uint32 { return min(v, u16Max) }
 
 func scaleGain(v uint64, gain uint64) uint64 {
 	if gain > 0 && v > u64Max/gain {

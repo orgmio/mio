@@ -89,9 +89,9 @@ func Handshake(ctx context.Context, raw net.Conn, peer Peer) (*Session, error) {
 	return secure, nil
 }
 
-// Accept 是服务端握手：对已通过 VerifyAuth 的连接，先读取客户端的份额记录，
+// Accept 是服务端握手：对已通过 AuthVerifier.Verify 的连接，先读取客户端的份额记录，
 // 再用共享密钥派生的密钥发出带服务端密钥份额的就绪帧，最后切换到混合密钥交换派生的会话密钥。
-// shared 来自 VerifyAuth；reader 必须是之前读取该连接时用的那个 bufio.Reader。
+// shared 来自 AuthVerifier.Verify；reader 必须是之前读取该连接时用的那个 bufio.Reader。
 // 返回的会话上用 Accept 接受客户端打开的流。
 func Accept(conn net.Conn, reader *bufio.Reader, shared, clientRandom, serverRandom []byte) (*Session, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(shareTimeout)); err != nil {

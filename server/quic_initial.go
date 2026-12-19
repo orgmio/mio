@@ -8,14 +8,6 @@ import (
 	"encoding/binary"
 )
 
-type initialStatus int
-
-const (
-	initialNone       initialStatus = iota // 不是能解开的 QUIC v1 客户端 Initial 包
-	initialIncomplete                      // 能解开，但这个包里还看不到 ClientHello 的开头
-	initialRandom                          // 已取得 ClientHello.random
-)
-
 var quicV1Salt = []byte{
 	0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
 	0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
@@ -47,45 +39,45 @@ func expandLabel(secret []byte, label string, length int) []byte {
 }
 
 // initialClientHelloRandom 按 RFC 9001 用 DCID 派生 Initial 密钥，解开客户端首包并取出 ClientHello.random。不修改 pkt。
-func initialClientHelloRandom(pkt []byte) ([]byte, initialStatus) {
+func initialClientHelloRandom(pkt []byte) []byte {
 	// 客户端的 Initial 数据报必须填充到至少 1200 字节。
 	if len(pkt) < 1200 || pkt[0]&0xf0 != 0xc0 || binary.BigEndian.Uint32(pkt[1:5]) != 1 {
-		return nil, initialNone
+		return nil
 	}
 	i := 5
 	dcidLen := int(pkt[i])
 	i++
 	if dcidLen > 20 || i+dcidLen >= len(pkt) {
-		return nil, initialNone
+		return nil
 	}
 	dcid := pkt[i : i+dcidLen]
 	i += dcidLen
 	scidLen := int(pkt[i])
 	if scidLen > 20 || i+1+scidLen >= len(pkt) {
-		return nil, initialNone
+		return nil
 	}
 	i += 1 + scidLen
 	tokenLen, n := readVarint(pkt[i:])
 	if n == 0 || tokenLen > uint64(len(pkt)-i-n) {
-		return nil, initialNone
+		return nil
 	}
 	i += n + int(tokenLen)
 	if i >= len(pkt) {
-		return nil, initialNone
+		return nil
 	}
 	length, n := readVarint(pkt[i:])
 	if n == 0 || length > uint64(len(pkt)-(i+n)) {
-		return nil, initialNone
+		return nil
 	}
 	pnOffset := i + n
 	end := pnOffset + int(length)
 	if pnOffset+20 > end {
-		return nil, initialNone
+		return nil
 	}
 
 	initialSecret, err := hkdf.Extract(sha256.New, dcid, quicV1Salt)
 	if err != nil {
-		return nil, initialNone
+		return nil
 	}
 	secret := expandLabel(initialSecret, "client in", 32)
 	key := expandLabel(secret, "quic key", 16)
@@ -94,7 +86,7 @@ func initialClientHelloRandom(pkt []byte) ([]byte, initialStatus) {
 
 	hpBlock, err := aes.NewCipher(hp)
 	if err != nil {
-		return nil, initialNone
+		return nil
 	}
 	var mask [16]byte
 	hpBlock.Encrypt(mask[:], pkt[pnOffset+4:pnOffset+20])
@@ -114,15 +106,15 @@ func initialClientHelloRandom(pkt []byte) ([]byte, initialStatus) {
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, initialNone
+		return nil
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, initialNone
+		return nil
 	}
 	plain, err := aead.Open(nil, nonce, packet[pnOffset+pnLen:], packet[:pnOffset+pnLen])
 	if err != nil {
-		return nil, initialNone
+		return nil
 	}
 
 	chunks := map[uint64][]byte{}
@@ -133,7 +125,7 @@ parse:
 			plain = plain[1:]
 		case 0x06: // CRYPTO
 			offset, n1 := readVarint(plain[1:])
-			size, n2 := readVarint(plain[1+max(n1, 0):])
+			size, n2 := readVarint(plain[1+n1:])
 			start := 1 + n1 + n2
 			if n1 == 0 || n2 == 0 || size > uint64(len(plain)-start) {
 				break parse
@@ -145,17 +137,17 @@ parse:
 		}
 	}
 
-	var data []byte
-	for {
-		chunk := chunks[uint64(len(data))]
+	var data [38]byte
+	for n := 0; n < len(data); {
+		chunk := chunks[uint64(n)]
 		if len(chunk) == 0 {
-			break
+			return nil
 		}
-		data = append(data, chunk...)
+		n += copy(data[n:], chunk)
 	}
 	// ClientHello：类型(1) 长度(3) 版本(2) random(32)
-	if len(data) < 38 || data[0] != 0x01 {
-		return nil, initialIncomplete
+	if data[0] != 0x01 {
+		return nil
 	}
-	return data[6:38], initialRandom
+	return data[6:38]
 }

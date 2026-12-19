@@ -16,9 +16,10 @@ func (d *demux) readPackets(ctx context.Context) {
 	conn := ipv4.NewPacketConn(d.sock)
 	msgs := make([]ipv4.Message, readBatch)
 	pkts := make([]*udpPacket, readBatch)
+	spill := make([][maxUDPPacket]byte, readBatch)
 	for i := range msgs {
 		pkts[i] = getPacket()
-		msgs[i].Buffers = [][]byte{pkts[i].data[:]}
+		msgs[i].Buffers = [][]byte{pkts[i].data[:], spill[i][packetSize:]}
 		msgs[i].OOB = pkts[i].oob[:]
 	}
 	defer func() {
@@ -42,6 +43,11 @@ func (d *demux) readPackets(ctx context.Context) {
 			}
 			p := pkts[i]
 			p.n, p.oobn, p.addr = msgs[i].N, msgs[i].NN, addr
+			if p.n > packetSize {
+				// 前 2 KiB 已直接写入池化小包，大包才需要拼接。
+				copy(spill[i][:packetSize], p.data[:])
+				p.large = spill[i][:p.n]
+			}
 			if d.dispatch(p, now) {
 				pkts[i] = getPacket()
 				msgs[i].Buffers[0] = pkts[i].data[:]

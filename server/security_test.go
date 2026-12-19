@@ -154,8 +154,8 @@ func TestDemuxAcceptsValidMioAndEvictsOldestWhenUnknownFull(t *testing.T) {
 		}
 		putPacket(p)
 	}
-	if d.unknown != maxUnknownFlows {
-		t.Fatalf("unknown = %d, want %d", d.unknown, maxUnknownFlows)
+	if d.relays.Len() != maxUnknownFlows {
+		t.Fatalf("unknown = %d, want %d", d.relays.Len(), maxUnknownFlows)
 	}
 
 	// 1. Valid mio Initial must still be accepted even when unknown flows are at capacity.
@@ -181,13 +181,13 @@ func TestDemuxAcceptsValidMioAndEvictsOldestWhenUnknownFull(t *testing.T) {
 	d.handle(extraAddr, extraPkt, base.Add(3*time.Second))
 	putPacket(extraPkt)
 
-	if d.unknown != maxUnknownFlows {
-		t.Fatalf("unknown after eviction = %d, want %d", d.unknown, maxUnknownFlows)
+	if d.relays.Len() != maxUnknownFlows {
+		t.Fatalf("unknown after eviction = %d, want %d", d.relays.Len(), maxUnknownFlows)
 	}
 	if _, exists := d.flows[oldestAddr]; exists {
 		t.Fatal("expected oldest unknown flow to be evicted")
 	}
-	if f := d.flows[mioAddr]; f == nil || f.kind != flowMio {
+	if f := d.flows[mioAddr]; f == nil || f.element != nil {
 		t.Fatal("mio flow must never be evicted by unknown flow capacity management")
 	}
 }

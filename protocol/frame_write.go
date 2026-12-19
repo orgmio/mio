@@ -31,8 +31,11 @@ const sessionWriteTimeout = 10 * time.Second
 // ensureWriteDeadline 仅在截止时间缩短或距上次设置已过半时才更新底层套接字的写入截止时间，避免每帧修改 runtime timer。
 // 调用方须持有 s.writeMu（或同时持有流的锁）。
 func (s *Session) ensureWriteDeadline(now, desired time.Time, hasStreamDeadline bool) error {
-	if !hasStreamDeadline {
-		if curNano := s.connWriteDeadline.Load(); curNano != 0 {
+	if curNano := s.connWriteDeadline.Load(); curNano != 0 {
+		if curNano == desired.UnixNano() {
+			return nil
+		}
+		if !hasStreamDeadline {
 			cur := time.Unix(0, curNano)
 			if !cur.Before(now.Add(sessionWriteTimeout/2)) && !desired.Before(cur) {
 				return nil

@@ -84,30 +84,40 @@ func authRecords(shared, clientRandom, serverRandom, share []byte) ([]byte, erro
 	return sealRecordInto(out, aead, 1, sharePlain), nil
 }
 
-// VerifyAuth 是服务端认证：用服务端私钥与客户端 ClientHello 里的 X25519 key_share 算出共享密钥，
-// 能解开认证记录（header 为其 5 字节记录头）即认证通过。返回的共享密钥交给 Accept。
-func VerifyAuth(key *ecdh.PrivateKey, clientKeyShare, clientRandom, serverRandom, header, body []byte) (shared []byte, ok bool) {
-	// 长度不可能是认证记录的直接跳过，不为它做 X25519。
+// AuthVerifier 在同一握手中复用密钥，避免对每条普通记录重复执行 X25519。
+type AuthVerifier struct {
+	shared      []byte
+	aead        cipher.AEAD
+	initialized bool
+	plain       [maxAuthPlain]byte
+	zero        [gcmNonceSize]byte
+}
+
+// Verify 的零值接收者可用。每个实例只用于同一组握手参数。
+func (v *AuthVerifier) Verify(key *ecdh.PrivateKey, clientKeyShare, clientRandom, serverRandom, header, body []byte) ([]byte, bool) {
 	if len(body) < 16 || len(body) > maxAuthPlain+16 {
 		return nil, false
 	}
-	pub, err := ecdh.X25519().NewPublicKey(clientKeyShare)
-	if err != nil {
+	if !v.initialized {
+		v.initialized = true
+		pub, err := ecdh.X25519().NewPublicKey(clientKeyShare)
+		if err != nil {
+			return nil, false
+		}
+		shared, err := key.ECDH(pub)
+		if err != nil {
+			return nil, false
+		}
+		v.shared = shared
+		v.aead, _ = authAEAD(shared, clientRandom, serverRandom)
+	}
+	if v.aead == nil {
 		return nil, false
 	}
-	shared, err = key.ECDH(pub)
-	if err != nil {
+	if _, err := v.aead.Open(v.plain[:0], v.zero[:], body, header); err != nil {
 		return nil, false
 	}
-	aead, err := authAEAD(shared, clientRandom, serverRandom)
-	if err != nil {
-		return nil, false
-	}
-	plain, err := aead.Open(nil, nonce(aead, 0), body, header)
-	if err != nil || len(plain) > maxAuthPlain {
-		return nil, false
-	}
-	return shared, true
+	return v.shared, true
 }
 
 // readShare 读取紧跟在认证记录后面的份额记录，返回客户端密钥份额。

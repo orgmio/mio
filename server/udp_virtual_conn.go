@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"net"
 	"os"
 	"sync"
@@ -45,6 +46,12 @@ func newVirtualConn(sock *net.UDPConn) *virtualConn {
 
 // push 把数据报放进 QUIC 的接收队列，队列满时丢弃并返回 false（p 仍归调用方）。
 func (v *virtualConn) push(p *udpPacket) bool {
+	// 扩展缓冲由下一轮收包复用，只有入队时才需要独立副本。
+	if p.n > packetSize {
+		p.large = bytes.Clone(p.payload())
+	} else {
+		p.large = nil
+	}
 	select {
 	case v.in <- p:
 		return true
@@ -108,7 +115,7 @@ func (v *virtualConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 	n := 0
 	for {
 		m := &ms[n]
-		m.N = copy(m.Buffers[0], p.data[:p.n])
+		m.N = copy(m.Buffers[0], p.payload())
 		m.NN = copy(m.OOB, p.oob[:p.oobn])
 		m.Flags = 0
 		m.Addr = p.addr
@@ -130,7 +137,7 @@ func (v *virtualConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	n, addr := copy(b, p.data[:p.n]), p.addr
+	n, addr := copy(b, p.payload()), p.addr
 	putPacket(p)
 	return n, addr, nil
 }
@@ -140,7 +147,7 @@ func (v *virtualConn) ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *net.U
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
-	n, oobn, addr = copy(b, p.data[:p.n]), copy(oob, p.oob[:p.oobn]), p.addr
+	n, oobn, addr = copy(b, p.payload()), copy(oob, p.oob[:p.oobn]), p.addr
 	putPacket(p)
 	return n, oobn, 0, addr, nil
 }

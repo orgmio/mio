@@ -59,10 +59,10 @@ func (s *Server) proxyWithMux(ctx context.Context, conn net.Conn, mux *protocol.
 				var idBuf [4]byte
 				binary.BigEndian.PutUint32(idBuf[:], id)
 				if _, err := conn.Write(idBuf[:]); err == nil {
-					relayUDPAssociationDatagram(ctx, conn, mux, id, rx)
+					relayUDPAssociation(ctx, conn, mux, id, rx)
 				}
 			} else {
-				relayUDPAssociation(ctx, conn)
+				relayUDPAssociation(ctx, conn, nil, 0, nil)
 			}
 		}
 		return
@@ -94,21 +94,12 @@ func (s *Server) proxyWithMux(ctx context.Context, conn net.Conn, mux *protocol.
 	pipe(conn, remote)
 }
 
-var copyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 64<<10)
-		return &b
-	},
-}
-
 // pipe 双向拷贝；一侧正常结束时只半关闭对端，出错则两端都关闭。
 func pipe(a, b net.Conn) {
 	var wg sync.WaitGroup
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		bp := copyBufPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(dst, src, *bp)
-		copyBufPool.Put(bp)
+		_, err := io.Copy(dst, src)
 		if err != nil {
 			dst.Close()
 			src.Close()

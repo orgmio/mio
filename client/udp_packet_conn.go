@@ -58,8 +58,8 @@ type udpPacketConn struct {
 	closeOnce  sync.Once
 	readMu     sync.Mutex
 	writeMu    sync.Mutex
-	buf        [protocol.MaxDatagramSize]byte
-	writeBuf   [protocol.MaxDatagramSize]byte
+	buf        []byte
+	writeBuf   []byte
 }
 
 func (c *udpPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -80,18 +80,17 @@ func (c *udpPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		} else {
 			stream := udpStreamIO{Conn: c.stream}
 			var err error
-			datagram, err = protocol.ReadDatagram(&stream, c.buf[:])
+			if c.buf == nil {
+				c.buf = make([]byte, protocol.MaxDatagramSize)
+			}
+			datagram, err = protocol.ReadDatagram(&stream, c.buf)
 			if err != nil {
 				stream.closeOnError(err)
 				return 0, nil, err
 			}
 		}
-		source, payload, err := protocol.ParseDatagram(datagram)
-		if err != nil {
-			continue
-		}
-		addr, err := netip.ParseAddrPort(source)
-		if err == nil {
+		header, payload := protocol.SplitDatagram(datagram)
+		if addr := protocol.DatagramAddrPort(header); addr.IsValid() {
 			return copy(p, payload), net.UDPAddrFromAddrPort(addr), nil
 		}
 	}
@@ -127,8 +126,16 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if addr == nil {
 		return 0, errors.New("mio UDP requires an IP endpoint")
 	}
-	target, err := netip.ParseAddrPort(addr.String())
-	if err != nil || target.Addr().Zone() != "" || target.Port() == 0 {
+	var target netip.AddrPort
+	if udp, ok := addr.(*net.UDPAddr); ok {
+		if udp == nil || udp.Port < 1 || udp.Port > 65535 {
+			return 0, errors.New("invalid mio UDP destination")
+		}
+		target = udp.AddrPort()
+	} else {
+		target, _ = netip.ParseAddrPort(addr.String())
+	}
+	if !target.IsValid() || target.Addr().Zone() != "" || target.Port() == 0 {
 		return 0, errors.New("invalid mio UDP destination")
 	}
 	ap := target.Addr().Unmap()
@@ -153,16 +160,21 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	copy(c.writeBuf[:hdrLen], hdr[:hdrLen])
-	copy(c.writeBuf[hdrLen:], p)
+	size := protocol.DatagramPrefix + hdrLen + len(p)
+	if cap(c.writeBuf) < size {
+		c.writeBuf = make([]byte, max(2048, size))
+	}
+	packet := c.writeBuf[:size]
+	copy(packet[protocol.DatagramPrefix:], hdr[:hdrLen])
+	copy(packet[protocol.DatagramPrefix+hdrLen:], p)
 	if c.mux != nil {
-		if err := c.mux.Send(c.assocID, c.writeBuf[:hdrLen+len(p)]); err != nil {
+		if err := c.mux.SendInPlace(c.assocID, packet); err != nil {
 			return 0, err
 		}
 		return len(p), nil
 	}
 	stream := udpStreamIO{Conn: c.stream}
-	if err := protocol.WriteDatagram(&stream, c.writeBuf[:hdrLen+len(p)]); err != nil {
+	if err := protocol.WriteDatagramInPlace(&stream, packet); err != nil {
 		stream.closeOnError(err)
 		return 0, err
 	}

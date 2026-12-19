@@ -40,12 +40,13 @@ func NewSOCKS5(cfg config.Outbound) (*SOCKS5Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	node := &SOCKS5Node{config: cfg, dialer: newDialer(protocol.Peer{
+	node := &SOCKS5Node{config: cfg, dialer: NewDialer(protocol.Peer{
 		Server:     cfg.Server,
 		ServerPort: cfg.ServerPort,
 		Dest:       cfg.Dest,
 		PublicKey:  publicKey,
-	}, cfg.Transport)}
+	})}
+	node.dialer.transport = cfg.Transport
 	node.dialer.early.Store(true)
 	node.server = socks5.NewServer(
 		socks5.WithLogger(slogLogger{}),

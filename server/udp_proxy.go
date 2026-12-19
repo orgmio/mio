@@ -5,7 +5,6 @@ import (
 	"context"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/orgmio/mio/protocol"
@@ -15,264 +14,216 @@ const (
 	maxUDPTargets = 64
 	udpTargetIdle = time.Minute
 	udpIOTimeout  = 5 * time.Second
+	// 仅在目标拨号期间暂存，同一关联最多缓存 1 MiB。
+	maxPendingPerTarget = 32
+	maxPendingBytes     = 1 << 20
 )
 
-func relayUDPAssociation(parent context.Context, tunnel net.Conn) {
-	ctx, cancel := context.WithCancel(parent)
-	stop := context.AfterFunc(ctx, func() { tunnel.SetDeadline(time.Now()) })
-
-	targets := make(map[string]*net.UDPConn)
-	var targetsMu, writeMu sync.Mutex
-	var readers sync.WaitGroup
-	defer func() {
-		cancel()
-		targetsMu.Lock()
-		for _, socket := range targets {
-			socket.Close()
-		}
-		targetsMu.Unlock()
-		readers.Wait()
-		stop()
-	}()
-
-	dialer := newOutboundDialer()
-	buf := make([]byte, protocol.MaxDatagramSize)
-	for ctx.Err() == nil {
-		datagram, err := protocol.ReadDatagram(tunnel, buf)
-		if err != nil {
-			return
-		}
-		target, payload, err := protocol.ParseDatagram(datagram)
-		if err != nil {
-			continue
-		}
-
-		targetsMu.Lock()
-		socket := targets[target]
-		full := len(targets) >= maxUDPTargets
-		targetsMu.Unlock()
-		if socket == nil {
-			if full {
-				continue
-			}
-			conn, err := dialer.DialContext(ctx, "udp", target)
-			if err != nil {
-				continue
-			}
-			socket = conn.(*net.UDPConn)
-			socket.SetReadDeadline(time.Now().Add(udpTargetIdle))
-			targetsMu.Lock()
-			if existing := targets[target]; existing != nil {
-				targetsMu.Unlock()
-				socket.Close()
-				socket = existing
-			} else if len(targets) >= maxUDPTargets {
-				targetsMu.Unlock()
-				socket.Close()
-				continue
-			} else {
-				targets[target] = socket
-				targetsMu.Unlock()
-				readers.Go(func() {
-					defer func() {
-						socket.Close()
-						targetsMu.Lock()
-						if targets[target] == socket {
-							delete(targets, target)
-						}
-						targetsMu.Unlock()
-					}()
-					relayUDPReplies(ctx, cancel, tunnel, &writeMu, socket)
-				})
-			}
-		}
-		socket.SetWriteDeadline(time.Now().Add(udpIOTimeout))
-		if _, err := socket.Write(payload); err == nil {
-			socket.SetReadDeadline(time.Now().Add(udpTargetIdle))
-		}
-	}
+type udpTarget struct {
+	socket   *net.UDPConn
+	pending  [][]byte
+	buffered int
+	last     time.Time
 }
 
-func relayUDPReplies(ctx context.Context, cancel context.CancelFunc, tunnel net.Conn, writeMu *sync.Mutex, socket *net.UDPConn) {
-	var source bytes.Buffer
-	if err := protocol.WriteRequest(&source, socket.RemoteAddr().String()); err != nil {
+type udpAssociation struct {
+	ctx         context.Context
+	dial        func(context.Context, string, string) (net.Conn, error)
+	reply       func([]byte) error
+	mu          sync.Mutex
+	targets     map[string]*udpTarget
+	queuedBytes int
+	workers     sync.WaitGroup
+}
+
+// forward 用原始地址头查表，命中时不分配地址字符串。每个目标只启动一次拨号。
+func (a *udpAssociation) forward(datagram []byte) {
+	header, payload := protocol.SplitDatagram(datagram)
+	if header == nil {
 		return
 	}
-
-	// 多预留 1 个字节，以便识别并丢弃被截断或超长的应答。
-	reply := make([]byte, protocol.MaxDatagramSize+1)
-	headerSize := copy(reply, source.Bytes())
-	for {
-		n, err := socket.Read(reply[headerSize:])
-		if err != nil {
+	a.mu.Lock()
+	t := a.targets[string(header)]
+	if t != nil && t.socket != nil {
+		t.last = time.Now()
+		socket := t.socket
+		a.mu.Unlock()
+		socket.Write(payload)
+		return
+	}
+	if a.queuedBytes+len(payload) > maxPendingBytes {
+		a.mu.Unlock()
+		return
+	}
+	if t == nil {
+		if len(a.targets) >= maxUDPTargets {
+			a.mu.Unlock()
 			return
 		}
-		socket.SetReadDeadline(time.Now().Add(udpTargetIdle))
-		size := headerSize + n
-		if size > protocol.MaxDatagramSize {
+		key := string(header)
+		t = &udpTarget{}
+		a.targets[key] = t
+		a.workers.Go(func() { a.runTarget(key, t) })
+	}
+	if len(t.pending) < maxPendingPerTarget {
+		// TCP 收包缓冲会在下一次读取时复用。
+		t.pending = append(t.pending, bytes.Clone(payload))
+		a.queuedBytes += len(payload)
+		t.buffered += len(payload)
+	}
+	a.mu.Unlock()
+}
+
+func (a *udpAssociation) runTarget(key string, t *udpTarget) {
+	defer func() {
+		a.mu.Lock()
+		a.queuedBytes -= t.buffered
+		if a.targets[key] == t {
+			delete(a.targets, key)
+		}
+		a.mu.Unlock()
+	}()
+	conn, err := a.dial(a.ctx, "udp", protocol.DatagramTarget([]byte(key)))
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	socket := conn.(*net.UDPConn)
+	stop := context.AfterFunc(a.ctx, func() { socket.Close() })
+	defer stop()
+
+	// 先按接收顺序排空拨号期间的包，再开放直接发送。网络操作不占用关联锁。
+	socket.SetWriteDeadline(time.Now().Add(udpIOTimeout))
+	for {
+		a.mu.Lock()
+		batch := t.pending
+		t.pending = nil
+		if len(batch) == 0 {
+			socket.SetWriteDeadline(time.Time{})
+			t.last = time.Now()
+			t.socket = socket
+			a.mu.Unlock()
+			break
+		}
+		a.mu.Unlock()
+		sent := 0
+		for _, p := range batch {
+			if _, err := socket.Write(p); err != nil {
+				return
+			}
+			sent += len(p)
+		}
+		a.mu.Lock()
+		t.buffered -= sent
+		a.queuedBytes -= sent
+		a.mu.Unlock()
+	}
+	var source bytes.Buffer
+	if protocol.WriteRequest(&source, socket.RemoteAddr().String()) != nil {
+		return
+	}
+	reply := make([]byte, protocol.DatagramPrefix+protocol.MaxDatagramSize+1)
+	nHeader := protocol.DatagramPrefix + copy(reply[protocol.DatagramPrefix:], source.Bytes())
+	for {
+		n, err := socket.Read(reply[nHeader:])
+		if err != nil || a.ctx.Err() != nil {
+			return
+		}
+		if nHeader+n == len(reply) {
 			continue
 		}
-
-		writeMu.Lock()
-		if ctx.Err() != nil {
-			writeMu.Unlock()
-			return
-		}
-		tunnel.SetWriteDeadline(time.Now().Add(udpIOTimeout))
-		err = protocol.WriteDatagram(tunnel, reply[:size])
-		tunnel.SetWriteDeadline(time.Time{})
-		writeMu.Unlock()
-		if err != nil {
-			cancel()
+		a.mu.Lock()
+		t.last = time.Now()
+		a.mu.Unlock()
+		if err := a.reply(reply[:nHeader+n]); err != nil {
 			return
 		}
 	}
 }
 
-type udpTargetEntry struct {
-	socket     *net.UDPConn
-	lastActive atomic.Int64
+func (a *udpAssociation) reap() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case now := <-ticker.C:
+			var expired []*net.UDPConn
+			a.mu.Lock()
+			for k, t := range a.targets {
+				if t.socket != nil && now.Sub(t.last) >= udpTargetIdle {
+					delete(a.targets, k)
+					expired = append(expired, t.socket)
+				}
+			}
+			a.mu.Unlock()
+			for _, s := range expired {
+				s.Close()
+			}
+		}
+	}
 }
 
-func relayUDPAssociationDatagram(parent context.Context, control net.Conn, mux *protocol.DatagramMux, assocID uint32, rx <-chan []byte) {
+// TCP 和 QUIC 共用目标表、异步拨号及空闲回收，仅关联的读写方式不同。
+func relayUDPAssociation(parent context.Context, control net.Conn, mux *protocol.DatagramMux, id uint32, rx <-chan []byte) {
 	ctx, cancel := context.WithCancel(parent)
+	dialer := newOutboundDialer()
+	a := udpAssociation{ctx: ctx, dial: dialer.DialContext, targets: make(map[string]*udpTarget)}
 	stop := context.AfterFunc(ctx, func() { control.SetDeadline(time.Now()) })
-
-	targets := make(map[string]*udpTargetEntry)
-	var targetsMu sync.RWMutex
-	var readers sync.WaitGroup
-
-	// 监听控制流关闭，以便及时清理关联的 UDP socket。
-	readers.Go(func() {
-		var buf [1]byte
-		control.Read(buf[:])
-		cancel()
-	})
-
-	// 定期清理空闲目标 socket，避免每包调用 SetReadDeadline/SetWriteDeadline。
-	readers.Go(func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
+	defer func() { cancel(); a.workers.Wait(); stop() }()
+	a.workers.Go(a.reap)
+	if mux != nil {
+		a.reply = func(p []byte) error {
+			// 单个不可靠数据报发送失败不应关闭整个关联。
+			_ = mux.SendInPlace(id, p)
+			return nil
+		}
+		a.workers.Go(func() {
+			var b [1]byte
+			control.Read(b[:])
+			cancel()
+		})
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
-				cutoff := now.Add(-udpTargetIdle).UnixNano()
-				targetsMu.RLock()
-				var expired []*udpTargetEntry
-				for _, entry := range targets {
-					if entry.lastActive.Load() < cutoff {
-						expired = append(expired, entry)
-					}
+			case pkt, ok := <-rx:
+				if !ok {
+					return
 				}
-				targetsMu.RUnlock()
-				for _, entry := range expired {
-					entry.socket.Close()
-				}
+				a.forward(pkt)
 			}
 		}
-	})
-
-	defer func() {
-		cancel()
-		targetsMu.Lock()
-		for _, entry := range targets {
-			entry.socket.Close()
+	}
+	var writeMu sync.Mutex
+	var refreshWrite time.Time
+	a.reply = func(p []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		targetsMu.Unlock()
-		readers.Wait()
-		stop()
-	}()
-
-	dialer := newOutboundDialer()
-	for {
-		var datagram []byte
-		select {
-		case <-ctx.Done():
-			return
-		case pkt, ok := <-rx:
-			if !ok {
-				return
+		now := time.Now()
+		if !now.Before(refreshWrite) {
+			if err := control.SetWriteDeadline(now.Add(udpIOTimeout)); err != nil {
+				cancel()
+				return err
 			}
-			datagram = pkt
+			refreshWrite = now.Add(time.Second)
 		}
-
-		target, payload, err := protocol.ParseDatagram(datagram)
+		err := protocol.WriteDatagramInPlace(control, p)
 		if err != nil {
-			continue
+			cancel()
 		}
-
-		targetsMu.RLock()
-		entry := targets[target]
-		full := len(targets) >= maxUDPTargets
-		targetsMu.RUnlock()
-
-		if entry == nil {
-			if full {
-				continue
-			}
-			conn, err := dialer.DialContext(ctx, "udp", target)
-			if err != nil {
-				continue
-			}
-			socket := conn.(*net.UDPConn)
-			newEntry := &udpTargetEntry{socket: socket}
-			newEntry.lastActive.Store(time.Now().UnixNano())
-
-			targetsMu.Lock()
-			if existing := targets[target]; existing != nil {
-				targetsMu.Unlock()
-				socket.Close()
-				entry = existing
-			} else if len(targets) >= maxUDPTargets {
-				targetsMu.Unlock()
-				socket.Close()
-				continue
-			} else {
-				targets[target] = newEntry
-				targetsMu.Unlock()
-				entry = newEntry
-				readers.Go(func() {
-					defer func() {
-						socket.Close()
-						targetsMu.Lock()
-						if targets[target] == newEntry {
-							delete(targets, target)
-						}
-						targetsMu.Unlock()
-					}()
-					relayUDPRepliesDatagram(ctx, mux, assocID, newEntry)
-				})
-			}
-		}
-
-		entry.lastActive.Store(time.Now().UnixNano())
-		entry.socket.Write(payload)
+		return err
 	}
-}
-
-func relayUDPRepliesDatagram(ctx context.Context, mux *protocol.DatagramMux, assocID uint32, entry *udpTargetEntry) {
-	var source bytes.Buffer
-	if err := protocol.WriteRequest(&source, entry.socket.RemoteAddr().String()); err != nil {
-		return
-	}
-
-	reply := make([]byte, protocol.MaxDatagramSize+1)
-	headerSize := copy(reply, source.Bytes())
-	for {
-		n, err := entry.socket.Read(reply[headerSize:])
+	buf := make([]byte, protocol.MaxDatagramSize)
+	for ctx.Err() == nil {
+		packet, err := protocol.ReadDatagram(control, buf)
 		if err != nil {
 			return
 		}
-		entry.lastActive.Store(time.Now().UnixNano())
-		size := headerSize + n
-		if size > protocol.MaxDatagramSize {
-			continue
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		_ = mux.Send(assocID, reply[:size])
+		a.forward(packet)
 	}
 }

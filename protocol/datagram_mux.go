@@ -13,13 +13,6 @@ type DatagramConn interface {
 	ReceiveDatagram(context.Context) ([]byte, error)
 }
 
-var muxBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 4096)
-		return &b
-	},
-}
-
 // DatagramMux 在单条 QUIC 连接上按 4 字节 assocID 多路复用无序 UDP 数据报。
 type DatagramMux struct {
 	conn   DatagramConn
@@ -96,19 +89,11 @@ func (m *DatagramMux) Allocate() (uint32, <-chan []byte, func()) {
 	}
 }
 
-// Send 发送带 4 字节 assocID 前缀的无序数据报。
-func (m *DatagramMux) Send(id uint32, payload []byte) error {
-	need := 4 + len(payload)
-	bp := muxBufPool.Get().(*[]byte)
-	buf := *bp
-	if cap(buf) < need {
-		buf = make([]byte, need)
-	} else {
-		buf = buf[:need]
+// SendInPlace 在调用方预留的 DatagramPrefix 字节中写入关联编号。
+func (m *DatagramMux) SendInPlace(id uint32, packet []byte) error {
+	if len(packet) < DatagramPrefix+minDatagramSize || len(packet) > DatagramPrefix+MaxDatagramSize {
+		return errDatagramSize
 	}
-	binary.BigEndian.PutUint32(buf[:4], id)
-	copy(buf[4:], payload)
-	err := m.conn.SendDatagram(buf)
-	muxBufPool.Put(bp)
-	return err
+	binary.BigEndian.PutUint32(packet, id)
+	return m.conn.SendDatagram(packet)
 }

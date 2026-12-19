@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync/atomic"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/orgmio/mio/protocol"
 	"github.com/things-go/go-socks5"
 	"github.com/things-go/go-socks5/statute"
@@ -59,15 +61,13 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 	if err := socks5.SendReply(writer, statute.RepSuccess, relay.LocalAddr()); err != nil {
 		return err
 	}
-	relay.SetReadDeadline(time.Now().Add(socksUDPIdleTimeout))
-
-	var client atomic.Pointer[netip.AddrPort]
+	var client socksUDPClient
 	var forwardErr error
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
 		defer cancel()
-		forwardErr = forwardSOCKSDatagrams(relay, tunnel, mux, assocID, peer.AddrPort().Addr().Unmap(), request.RawDestAddr.Port, &client)
+		forwardErr = forwardSOCKSDatagrams(relay, tunnel, mux, assocID, peer.AddrPort().Addr().Unmap(), request.RawDestAddr.Port, &client, socksUDPIdleTimeout)
 	}()
 
 	reply := make([]byte, socksUDPHeaderSize+protocol.MaxDatagramSize)
@@ -106,21 +106,45 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 				return err
 			}
 		}
-		if _, _, err := protocol.ParseDatagram(datagram); err != nil {
+		if h, _ := protocol.SplitDatagram(datagram); h == nil {
 			continue
 		}
-		if addr := client.Load(); addr != nil {
-			relay.WriteToUDPAddrPort(reply[:socksUDPHeaderSize+len(datagram)], *addr)
+		if addr := client.addr.Load(); addr != nil {
+			if _, err := relay.WriteToUDPAddrPort(reply[:socksUDPHeaderSize+len(datagram)], *addr); err == nil {
+				client.last.Store(time.Now().UnixNano())
+			}
 		}
 	}
 }
 
-func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, mux *protocol.DatagramMux, assocID uint32, peer netip.Addr, port int, client *atomic.Pointer[netip.AddrPort]) error {
+type socksUDPClient struct {
+	addr atomic.Pointer[netip.AddrPort]
+	last atomic.Int64
+}
+
+func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, mux *protocol.DatagramMux, assocID uint32, peer netip.Addr, port int, client *socksUDPClient, idle time.Duration) error {
+	// 只在原期限到达时检查双向活跃时间，避免每个包都重设读定时器。
+	client.last.Store(time.Now().UnixNano())
+	if err := relay.SetReadDeadline(time.Now().Add(idle)); err != nil {
+		return err
+	}
+
 	// 多预留 1 个字节，用于识别超长或被截断的数据报。
-	packet := make([]byte, socksUDPHeaderSize+protocol.MaxDatagramSize+1)
+	buf := make([]byte, protocol.DatagramPrefix+protocol.MaxDatagramSize+1)
+	packet := buf[protocol.DatagramPrefix-socksUDPHeaderSize:]
+	var refreshWrite time.Time
 	for {
 		n, addr, err := relay.ReadFromUDPAddrPort(packet)
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				deadline := time.Unix(0, client.last.Load()).Add(idle)
+				if time.Now().Before(deadline) {
+					if err := relay.SetReadDeadline(deadline); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
@@ -129,30 +153,40 @@ func forwardSOCKSDatagrams(relay *net.UDPConn, tunnel net.Conn, mux *protocol.Da
 		if addr.Addr().Unmap() != peer || (port != 0 && int(addr.Port()) != port) {
 			continue
 		}
-		if pinned := client.Load(); pinned != nil && *pinned != addr {
+		if pinned := client.addr.Load(); pinned != nil && *pinned != addr {
 			continue
 		}
 		if n <= socksUDPHeaderSize || n == len(packet) || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
 			continue
 		}
 		datagram := packet[socksUDPHeaderSize:n]
-		if _, _, err := protocol.ParseDatagram(datagram); err != nil {
+		if h, _ := protocol.SplitDatagram(datagram); h == nil {
 			continue
 		}
-		if client.Load() == nil {
-			client.Store(&addr)
+		if client.addr.Load() == nil {
+			pinned := addr
+			client.addr.Store(&pinned)
 		}
+		now := time.Now()
+		client.last.Store(now.UnixNano())
+		frame := buf[:protocol.DatagramPrefix+len(datagram)]
 		if mux != nil {
-			if err := mux.Send(assocID, datagram); err != nil {
+			if err := mux.SendInPlace(assocID, frame); err != nil {
+				if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
+					continue
+				}
 				return err
 			}
 			continue
 		}
-		relay.SetReadDeadline(time.Now().Add(socksUDPIdleTimeout))
-		tunnel.SetWriteDeadline(time.Now().Add(socksUDPIdleTimeout))
-		err = protocol.WriteDatagram(tunnel, datagram)
-		tunnel.SetWriteDeadline(time.Time{})
-		if err != nil {
+		// TCP 关联独占这条流，持续发送时每秒最多更新一次写期限。
+		if !now.Before(refreshWrite) {
+			if err := tunnel.SetWriteDeadline(now.Add(socksUDPIdleTimeout)); err != nil {
+				return err
+			}
+			refreshWrite = now.Add(time.Second)
+		}
+		if err := protocol.WriteDatagramInPlace(tunnel, frame); err != nil {
 			return err
 		}
 	}

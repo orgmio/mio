@@ -89,15 +89,6 @@ func WriteRequest(w io.Writer, target string) error {
 	return writeAll(w, buf)
 }
 
-// ReadRequest 读取客户端发来的目标地址，返回 host:port。
-func ReadRequest(r io.Reader) (string, error) {
-	var kind [1]byte
-	if _, err := io.ReadFull(r, kind[:]); err != nil {
-		return "", err
-	}
-	return readTarget(r, kind[0])
-}
-
 func readTarget(r io.Reader, kind byte) (string, error) {
 	var host string
 	switch kind {

@@ -36,12 +36,8 @@ type Dialer struct {
 }
 
 func NewDialer(peer protocol.Peer) *Dialer {
-	return newDialer(peer, config.TransportAuto)
-}
-
-func newDialer(peer protocol.Peer, transport config.Transport) *Dialer {
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &Dialer{peer: peer, transport: transport, ctx: ctx, cancel: cancel}
+	d := &Dialer{peer: peer, ctx: ctx, cancel: cancel}
 	d.tcp = newTCPPool(ctx, peer, &d.early)
 	return d
 }

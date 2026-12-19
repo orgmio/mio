@@ -12,13 +12,8 @@ import (
 	"github.com/orgmio/mio/protocol"
 )
 
-// maxAuthAttempts 是握手后最多拿来尝试认证的客户端 Application Data 记录数。
-// 认证记录紧跟在客户端的 Finished 之后，超过这个数还没认证的连接不会再认证，之后只做原样转发。
 const (
-	maxAuthAttempts = 8
-
 	preAuthHandshakeTimeout = 15 * time.Second
-	preAuthIdleTimeout      = 60 * time.Second
 	relayPassthroughIdle    = 2 * time.Minute
 )
 
@@ -81,27 +76,24 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 	var clientRandom, clientKeyShare []byte // 仅在客户端方向的转发协程中读写
 	var shared []byte
 
-	client.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
-	dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
-
+	partial := func(conn net.Conn) func(bool) {
+		return func(waiting bool) {
+			var deadline time.Time
+			if waiting {
+				deadline = time.Now().Add(preAuthHandshakeTimeout)
+			}
+			conn.SetReadDeadline(deadline)
+		}
+	}
 	camouflageStopped := make(chan struct{})
 	go func() {
 		defer close(camouflageStopped)
-		err := tlsrecord.CopyRecords(client, bufio.NewReaderSize(trackedDest, 32<<10), func(header, body []byte) tlsrecord.Action {
-			switch {
-			// 遇到 HelloRetryRequest 时会有两条 ServerHello，以最后一条为准；跳过 HRR 自身（random 固定为 SHA-256("HelloRetryRequest")）。
-			case header[0] == tlsrecord.TypeHandshake && len(body) >= 38 && body[0] == tlsrecord.HandshakeServerHello:
-				if !bytes.Equal(body[6:38], tlsrecord.HelloRetryRequestRandom) {
-					random := bytes.Clone(body[6:38])
-					serverRandom.Store(&random)
-				}
-				dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
-			case header[0] == tlsrecord.TypeAppData:
-				// Application Data 只会出现在 ServerHello 之后，后面的内容不必再解析；空闲回收交由双向活跃看门狗接管。
-				dest.SetReadDeadline(time.Time{})
-				return tlsrecord.Passthrough
-			default:
-				dest.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
+		err := tlsrecord.CopyRecords(client, bufio.NewReaderSize(trackedDest, 32<<10), partial(dest), func(header, body []byte) tlsrecord.Action {
+			// 跳过 HelloRetryRequest，拿到真实 ServerHello 后仍须保持记录边界，直到认证接管。
+			if header[0] == tlsrecord.TypeHandshake && len(body) >= 38 && body[0] == tlsrecord.HandshakeServerHello && !bytes.Equal(body[6:38], tlsrecord.HelloRetryRequestRandom) {
+				random := bytes.Clone(body[6:38])
+				serverRandom.Store(&random)
+				return tlsrecord.ForwardRecords
 			}
 			return tlsrecord.Forward
 		})
@@ -115,31 +107,22 @@ func (s *Server) relay(client, dest net.Conn) (*protocol.Session, bool) {
 		}
 	}()
 
-	attempts := 0
-	err := tlsrecord.CopyRecords(dest, clientReader, func(header, body []byte) tlsrecord.Action {
-		// 只取第一条 ClientHello：HelloRetryRequest 之后客户端会换一个 key_share，而它的认证密钥是用第一个算的。
-		if clientRandom == nil && header[0] == tlsrecord.TypeHandshake && len(body) >= 38 && body[0] == tlsrecord.HandshakeClientHello {
-			clientRandom = bytes.Clone(body[6:38])
-			clientKeyShare, _ = tlsrecord.X25519KeyShare(body)
-		}
-		if header[0] != tlsrecord.TypeAppData {
-			client.SetReadDeadline(time.Now().Add(preAuthHandshakeTimeout))
-			return tlsrecord.Forward
+	var verifier protocol.AuthVerifier
+	err := tlsrecord.CopyRecords(dest, clientReader, partial(client), func(header, body []byte) tlsrecord.Action {
+		// HRR 后继续使用第一次有效的 X25519 份额。
+		if clientKeyShare == nil && header[0] == tlsrecord.TypeHandshake && len(body) >= 38 && body[0] == tlsrecord.HandshakeClientHello {
+			if share, ok := tlsrecord.X25519KeyShare(body); ok {
+				clientRandom = bytes.Clone(body[6:38])
+				clientKeyShare = share
+			}
 		}
 		random := serverRandom.Load()
-		if random == nil || clientKeyShare == nil {
-			client.SetReadDeadline(time.Time{})
-			return tlsrecord.Passthrough
+		if header[0] == tlsrecord.TypeAppData && random != nil && clientKeyShare != nil {
+			if secret, ok := verifier.Verify(s.key, clientKeyShare, clientRandom, *random, header, body); ok {
+				shared = secret
+				return tlsrecord.Claim
+			}
 		}
-		var ok bool
-		if shared, ok = protocol.VerifyAuth(s.key, clientKeyShare, clientRandom, *random, header, body); ok {
-			return tlsrecord.Claim
-		}
-		if attempts++; attempts >= maxAuthAttempts {
-			client.SetReadDeadline(time.Time{})
-			return tlsrecord.Passthrough
-		}
-		client.SetReadDeadline(time.Now().Add(preAuthIdleTimeout))
 		return tlsrecord.Forward
 	})
 
