@@ -52,18 +52,25 @@ func (s *Server) proxyWithMux(ctx context.Context, conn net.Conn, mux *protocol.
 		return
 	}
 	if request.UDPAssociate {
-		if err := protocol.WriteReply(conn, true); err == nil {
-			if mux != nil {
-				id, rx, unregister := mux.Allocate()
-				defer unregister()
-				var idBuf [4]byte
-				binary.BigEndian.PutUint32(idBuf[:], id)
-				if _, err := conn.Write(idBuf[:]); err == nil {
-					relayUDPAssociation(ctx, conn, mux, id, rx)
-				}
-			} else {
+		if mux == nil {
+			if protocol.WriteReply(conn, true) == nil {
 				relayUDPAssociation(ctx, conn, nil, 0, nil)
 			}
+			return
+		}
+		id, rx, unregister := mux.Allocate()
+		if id == 0 {
+			protocol.WriteReply(conn, false)
+			return
+		}
+		defer unregister()
+		if protocol.WriteReply(conn, true) != nil {
+			return
+		}
+		var idBuf [4]byte
+		binary.BigEndian.PutUint32(idBuf[:], id)
+		if _, err := conn.Write(idBuf[:]); err == nil {
+			relayUDPAssociation(ctx, conn, mux, id, rx)
 		}
 		return
 	}

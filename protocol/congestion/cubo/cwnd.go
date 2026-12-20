@@ -24,6 +24,10 @@ func (c *coreState) pace(p *params, in *ackIn) uint64 {
 		gain = 230
 	}
 	if c.restricted {
+		// 首个 ACK 就携带 CE 时，退避前还没有带宽样本。
+		if c.targetRate == 0 {
+			c.targetRate = max(1, uint32(uint64(base)*9/10))
+		}
 		base = min(base, c.targetRate)
 	}
 	if c.canProbeLoss(in) {
@@ -34,7 +38,10 @@ func (c *coreState) pace(p *params, in *ackIn) uint64 {
 	} else if in.caState >= caCWR {
 		gain = min(gain, 256)
 	}
-	c.targetRate = scale(base, gain)
+	// 受限期间保留退避上限，避免每次 ACK 都把排空增益乘回上限。
+	if !c.restricted {
+		c.targetRate = scale(base, gain)
+	}
 	rate := bwToRateBps(base, gain, in.maxPacingRate)
 	if c.phase == phaseFastStart && !c.startupGuard && in.caState < caCWR {
 		rate = max(rate, in.currentPacingRate)

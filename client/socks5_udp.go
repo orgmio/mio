@@ -57,6 +57,14 @@ func (node *SOCKS5Node) associateUDP(ctx context.Context, writer io.Writer, requ
 		tunnel.SetDeadline(time.Now())
 	})
 	defer unblock()
+	if mux != nil {
+		// QUIC 数据报不经过控制流，单独监听对端结束关联的通知。
+		go func() {
+			var b [1]byte
+			tunnel.Read(b[:])
+			cancel()
+		}()
+	}
 
 	if err := socks5.SendReply(writer, statute.RepSuccess, relay.LocalAddr()); err != nil {
 		return err

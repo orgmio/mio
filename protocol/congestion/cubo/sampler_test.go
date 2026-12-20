@@ -13,7 +13,7 @@ func TestSamplerRetainsReorderedPackets(t *testing.T) {
 	start := monotime.Now()
 	for i := range 5 {
 		sampler.onPacketSent(start.Add(time.Duration(i)*time.Millisecond),
-			congestion.ByteCount(i*1200), congestion.PacketNumber(i), 1200, true)
+			congestion.ByteCount(i*1200), congestion.PacketNumber(i), 1200, 1200, true)
 	}
 	sampler.onCongestionEvent(start.Add(20*time.Millisecond), []congestion.AckedPacketInfo{
 		{PacketNumber: 4, BytesAcked: 1200},

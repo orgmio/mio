@@ -27,21 +27,127 @@ CONF="$DIR/config.toml"
 PIDFILE="$DIR/mio.pid"
 LOG="$DIR/mio.log"
 log() { echo "[mio-client] $*"; }
-# 逐字节解码一次，禁止控制字符进入命令替换。
+# 按字节解码一次。用变量返回结果，避免命令替换吞掉末尾换行。
 decode_param() {
-  local LC_ALL=C rest=$1 prefix hex byte
-  [[ "$rest" != *[[:cntrl:]]* && "$rest" != *\\* ]] || return 1
+  local rest=$1 hex byte
+  decoded=
   while [[ "$rest" == *%* ]]; do
-    prefix=${rest%%\%*}
+    decoded+="${rest%%\%*}"
     rest=${rest#*%}
     hex=${rest:0:2}
-    [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]] || return 1
-    (( 16#$hex >= 32 && 16#$hex <= 126 && 16#$hex != 92 )) || return 1
-    printf -v byte "\\x$hex"
-    printf '%s%s' "$prefix" "$byte"
+    [[ "$hex" =~ ^[0-9a-fA-F]{2}$ && "$hex" != 00 ]] || return 1
+    printf -v byte '\\x%s' "$hex"
+    printf -v byte '%b' "$byte"
+    decoded+="$byte"
     rest=${rest:2}
   done
-  printf '%s' "$rest"
+  decoded+="$rest"
+  # UTF-8 合法字节序列，排除过长编码、代理项和超出 U+10FFFF 的码点。
+  local i n pending=0 low=128 high=191
+  for ((i=0; i<${#decoded}; i++)); do
+    printf -v n "%d" "'${decoded:i:1}"
+    n=$((n & 255))
+    if (( pending )); then
+      (( n >= low && n <= high )) || return 1
+      pending=$((pending - 1))
+      low=128 high=191
+    elif (( n < 128 )); then continue
+    elif (( n < 194 || n > 244 )); then return 1
+    elif (( n < 224 )); then pending=1
+    elif (( n < 240 )); then
+      pending=2
+      case $n in 224) low=160 ;; 237) high=159 ;; esac
+    else
+      pending=3
+      case $n in 240) low=144 ;; 244) high=143 ;; esac
+    fi
+  done
+  (( pending == 0 ))
+}
+
+valid_ipv4() {
+  local part
+  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  local IFS=.
+  for part in $1; do
+    [[ "$part" == 0 || "$part" != 0* ]] && (( 10#$part <= 255 )) || return 1
+  done
+}
+
+valid_ipv6() {
+  local ip=$1 group compressed=0 count=0
+  [[ "$ip" == *:* && "$ip" != *:::* ]] || return 1
+  if [[ "$ip" == *.* ]]; then
+    valid_ipv4 "${ip##*:}" || return 1
+    ip="${ip%:*}:0:0"
+  fi
+  [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
+  [[ "$ip" != :* || "$ip" == ::* ]] || return 1
+  [[ "$ip" != *: || "$ip" == *:: ]] || return 1
+  if [[ "$ip" == *::* ]]; then
+    [[ "${ip#*::}" != *::* ]] || return 1
+    compressed=1
+  fi
+  local IFS=:
+  for group in $ip; do
+    [[ -n "$group" ]] || continue
+    (( ${#group} <= 4 )) || return 1
+    count=$((count + 1))
+  done
+  (( compressed && count < 8 || !compressed && count == 8 ))
+}
+
+valid_host() {
+  local host=${1%.} label
+  if [[ "$1" == *:* ]]; then valid_ipv6 "$1"; return; fi
+  if [[ "$1" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then valid_ipv4 "$1"; return; fi
+  [[ "$host" =~ ^[a-zA-Z0-9.-]+$ && "$host" != .* && "$host" != *. && "$host" != *..* ]] || return 1
+  (( ${#host} <= 253 )) || return 1
+  local IFS=.
+  for label in $host; do
+    [[ "$label" != -* && "$label" != *- && ${#label} -le 63 ]] || return 1
+  done
+}
+
+parse_link() {
+  local LC_ALL=C link=$1 decoded param field query seen_dest=0 seen_key=0
+  local pattern='^[mM][iI][oO]://(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+):0*([1-9][0-9]{0,4})\?(.+)$'
+  [[ "$link" != *[[:cntrl:][:space:]]* && "$link" != *\\* ]] || die "分享链接格式错误"
+  if [[ "$link" == *'#'* ]]; then
+    decode_param "${link#*#}" || die "节点名编码无效"
+    [[ "$decoded" != *[[:cntrl:]]* ]] || die "节点名包含控制字符"
+    node_name=$decoded
+    link=${link%%#*}
+  fi
+  [[ "$link" =~ $pattern ]] || die "服务器地址或端口无效"
+  server=${BASH_REMATCH[1]}
+  port=${BASH_REMATCH[2]}
+  query=${BASH_REMATCH[3]}
+  (( port <= 65535 )) || die "服务器端口无效"
+  if [[ "$server" == \[* ]]; then
+    server=${server:1:${#server}-2}
+    valid_ipv6 "$server" || die "IPv6 地址无效"
+  else
+    valid_host "$server" || die "服务器地址无效"
+  fi
+  while [[ -n "$query" ]]; do
+    param=${query%%&*}
+    if [[ "$query" == *'&'* ]]; then query=${query#*&}; else query=; fi
+    decode_param "${param%%=*}" || die "参数名编码无效"
+    field=$decoded
+    decoded=
+    if [[ "$param" == *=* ]]; then
+      decode_param "${param#*=}" || die "参数值编码无效"
+    fi
+    case "$field" in
+      dest) (( !seen_dest )) || die "重复的 dest"; seen_dest=1; dest=$decoded ;;
+      public_key) (( !seen_key )) || die "重复的 public_key"; seen_key=1; key=$decoded ;;
+    esac
+  done
+  (( seen_dest && seen_key )) || die "缺少 dest 或 public_key"
+  valid_host "$dest" || die "dest 无效"
+  # 32 字节的无填充 base64url 最后一个字符的低两位必须为零。
+  [[ "$key" =~ ^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$ ]] || die "公钥编码无效"
 }
 
 die() { echo "[mio-client] 错误: $*" >&2; exit 1; }
@@ -73,6 +179,9 @@ test_exit() {
   log "出口 IP: $ip，请核对是否与服务器一致"
 }
 
+# 允许离线测试加载解析函数。
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 case "${1:-}" in
   stop) stop_client; exit 0 ;;
   uninstall)
@@ -81,7 +190,7 @@ case "${1:-}" in
     rm -f "$BIN" "$CONF" "$LOG" "$DIR/.managed"
     rmdir "$DIR" 2>/dev/null || true
     exit 0 ;;
-  ""|test|mio://*) ;;
+  ""|test|[mM][iI][oO]://*) ;;
   *) die "请输入完整的 mio:// 链接或 test、stop、uninstall" ;;
 esac
 
@@ -125,36 +234,11 @@ mkdir -p "$DIR"
 chmod 700 "$DIR"
 tmp=$(mktemp -d "$DIR/.install.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-if [[ "${1:-}" == mio://* ]]; then
+if [[ "${1:-}" == [mM][iI][oO]://* ]]; then
   SOCKS_PORT=${MIO_SOCKS_PORT:-10808}
-  link=${1#mio://}
-  link=${link%%#*}
-  pattern='^(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):([1-9][0-9]{0,4})\?(.+)$'
-  [[ "$link" =~ $pattern ]] || die "服务器地址或端口无效"
-  server=${BASH_REMATCH[1]}
-  port=${BASH_REMATCH[2]}
-  query=${BASH_REMATCH[3]}
-  server=${server#\[}
-  server=${server%\]}
-  (( port <= 65535 )) || die "服务器端口无效"
-  dest="" key=""
-  [[ "$query" != *$'\n'* && "$query" != *$'\r'* && "$query" != *\\* ]] || die "分享链接格式错误"
-  IFS='&' read -r -a params <<< "$query"
-  for param in "${params[@]}"; do
-    case "$param" in
-      dest=*) [ -z "$dest" ] || die "重复的 dest"; dest=${param#dest=} ;;
-      public_key=*) [ -z "$key" ] || die "重复的 public_key"; key=${param#public_key=} ;;
-    esac
-  done
-  dest=$(decode_param "$dest") || die "dest 编码无效"
-  key=$(decode_param "$key") || die "公钥编码无效"
-  # 兼容标准 Base64 的 32 字节公钥，写入配置前转成无填充 Base64URL。
-  if [[ "$key" =~ ^[a-zA-Z0-9+/]{43}=?$ ]]; then
-    key=${key%=}
-    key=${key//+/-}
-    key=${key//\//_}
-  fi
-  [[ "$dest" =~ ^[a-zA-Z0-9.-]+$ && "$key" =~ ^[a-zA-Z0-9_-]{43}$ ]] || die "dest 或公钥无效"
+  node_name=
+  parse_link "$1"
+  if [[ -n "$node_name" ]]; then printf "节点 %s\n" "$node_name"; fi
   cat > "$tmp/config" <<TOML
 [outbounds]
 socks_listen = "127.0.0.1"

@@ -12,8 +12,8 @@ const (
 
 	initialCwndPackets = 32
 	minCwndPackets     = 4
-	defaultInitRTTUs   = 60_000 // 尚未获得实测 RTT 前按 100ms 估算初始发送节奏
-	Version            = "v0.3.1"
+	defaultInitRTTUs   = 60_000 // 尚未获得实测 RTT 前按 60ms 估算初始发送节奏
+	Version            = "v0.3.2"
 )
 
 // Sender 实现 quic-go 的 CongestionControlEx 接口，在用户态 QUIC 连接上驱动 cubo 状态机。
@@ -206,7 +206,7 @@ func (s *Sender) OnPacketSent(
 	}
 
 	s.lastSent = packetNumber
-	s.sampler.onPacketSent(sentTime, priorInFlight, packetNumber, bytes, isRetransmittable)
+	s.sampler.onPacketSent(sentTime, priorInFlight, packetNumber, bytes, s.maxDatagramSize, isRetransmittable)
 }
 
 func (s *Sender) CanSend(bytesInFlight congestion.ByteCount) bool {
@@ -263,7 +263,7 @@ func (s *Sender) OnCongestionEventEx(
 
 	ecn := s.ecnPending
 	s.ecnPending = false
-	s.updateRecovery(ackedPackets, lostPackets, ecn, mss, srttUs, rttUs)
+	s.updateRecovery(ackedPackets, rs.largestLost, ecn, mss, srttUs, rttUs)
 
 	isCwndLim := s.wasCwndLim || priorInFlight+s.maxDatagramSize >= cwndBytes
 	if rs.ackedPkts > 0 {
@@ -304,14 +304,8 @@ func (s *Sender) OnCongestionEventEx(
 }
 
 // updateRecovery 每个发送窗口最多退避一次。恢复期间的丢包仍计入核心的每轮统计。
-func (s *Sender) updateRecovery(acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo, ecn bool, mss, srtt uint32, rtt int32) {
-	newEpisode := ecn
-	for _, pkt := range lost {
-		if pkt.PacketNumber > s.endRecoveryAt {
-			newEpisode = true
-			break
-		}
-	}
+func (s *Sender) updateRecovery(acked []congestion.AckedPacketInfo, largestLost congestion.PacketNumber, ecn bool, mss, srtt uint32, rtt int32) {
+	newEpisode := ecn || largestLost > s.endRecoveryAt
 	if newEpisode && s.caState != caLoss {
 		if s.InRecovery() {
 			s.core.onStateChange(caOpen, s.cwnd)

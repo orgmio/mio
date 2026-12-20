@@ -8,35 +8,21 @@
 
 现在走GitHub RAW，如果我未来嫌它速度慢我会二次镜像到我自己的`r2.867678.xyz`。
 
-三个脚本使用 Bash、curl、awk 和系统提供的 `sha256sum` 或 `shasum`。下载二进制时，脚本会读取 GitHub Release 的 SHA-256 并校验文件。若发布页缺少摘要或 GitHub API 限流，脚本会停止安装。
+服务端和客户端脚本使用 Bash、curl、awk 和系统提供的 `sha256sum` 或 `shasum`。下载二进制时，脚本会读取 GitHub Release 的 SHA-256 并校验文件。若发布页缺少摘要或 GitHub API 限流，脚本会停止安装。
 
 ### VPS 装服务端
 
-在 Debian 或 Ubuntu 上以 root 运行。需要 `ss`（iproute2）和 `flock`（util-linux）。systemd 和 Docker 任选一种。
-
-**systemd**
+在使用 systemd 的 Debian 或 Ubuntu 上以 root 运行。需要 `ss`（iproute2）和 `flock`（util-linux）。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-install.sh -o mio-install.sh && bash mio-install.sh
 ```
 
-**Docker**
-
-先安装并启动 Docker。默认使用 Alpine，设置 `MIO_IMAGE` 可指定镜像标签或摘要。
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-docker.sh -o mio-docker.sh && bash mio-docker.sh
-```
-
-首次安装可设置 `MIO_PORT` 和 `MIO_DEST`。请在云防火墙放行对应的 TCP 和 UDP 端口。脚本会尝试配置已启用的 UFW，不修改系统的 UDP 缓冲区设置。
-
-- 再次运行同一个脚本会保留配置并升级。读取已有配置需要下载的 Mio 支持 `mio node-info -c config.toml`，该命令输出监听端口、目标主机和公钥。旧版本缺少此命令时，脚本会在替换服务前停止。设置 `MIO_REGEN=1` 会备份原配置并重新生成密钥，需要重新分发链接。
-- 接管旧安装前请先备份，确认配置、二进制和同名服务或容器都属于该节点，再设置 `MIO_ADOPT=1`。systemd 使用 `/etc/mio` 和 `/usr/bin/mio`，Docker 使用 `/opt/mio` 和容器 `mio`。
-- 给原脚本传入 `uninstall` 会删除受管程序、配置和密钥。备份、系统账户及防火墙规则会保留。
+再次运行脚本会保留已有配置。安装脚本通过 `mio node-info --details` 读取传输模式和实际目标端口。旧版本缺少这个选项时，脚本会提示手动核对配置，并跳过自动添加 UFW 规则。已有的防火墙规则会保留。
 
 ### 终端连节点
 
-用服务端输出的完整链接替换示例。若自动获取公网地址失败，请手动替换链接中的服务器 IP。分享链接包含访问凭据，请妥善保存。
+客户端脚本直接用 Bash 解析[分享链接](share-uri.md)。用服务端输出的完整链接替换示例。若自动获取公网地址失败，请手动替换链接中的服务器 IP。分享链接包含访问凭据，请妥善保存。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-client.sh -o mio-client.sh && bash mio-client.sh 'mio://...'
@@ -256,3 +242,7 @@ chmod 0755 /etc/init.d/mio
 修改配置后运行 `/etc/init.d/mio restart`。
 
 省略配置中 `[log]` 的 `output` 时，可以用 `logread -e mio` 查看服务日志。
+
+# 关于docker
+
+我认为mio没必要跑在docker上，是的他确实没必要，所以现在、将来都不会有docker支持，你可以自己支持docker。

@@ -42,16 +42,3 @@ server_port = 443
 dest = "example.com"
 public_key = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
 ```
-
-转换成sing-box集成mio的格式：
-
-```json
-{
-  "type": "mio",
-  "tag": "我的节点",
-  "server": "mio.example.com",
-  "server_port": 443,
-  "dest": "example.com",
-  "public_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
-}
-```

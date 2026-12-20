@@ -19,8 +19,6 @@ jobs:
             dickname: "linux-amd64v3-glibc"
           - tag: "GOAMD64=v2 CC=gcc"
             dickname: "linux-amd64v2-glibc"
-          - tag: "GOAMD64=v1 CC=gcc"
-            dickname: "linux-amd64v1-glibc"
           - tag: "CC=gcc"
             dickname: "linux-amd64-glibc"
           - tag: "CC=musl-gcc"

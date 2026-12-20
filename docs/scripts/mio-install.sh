@@ -124,10 +124,18 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 read_config() {
-  "$tmp/mio" node-info -c "$1" > "$tmp/fields" ||
+  local options=(node-info -c "$1")
+  if "$tmp/mio" node-info --help | grep -q -- '--details'; then options+=(--details); fi
+  "$tmp/mio" "${options[@]}" > "$tmp/fields" ||
     die "读取配置失败，请检查配置并使用支持 node-info 的 Mio 版本"
-  read -r PORT DEST PUBKEY < "$tmp/fields"
+  read -r PORT DEST PUBKEY TRANSPORT DEST_PORT < "$tmp/fields"
   valid_port "$PORT" || die "配置中的端口无效"
+  if [ -z "$TRANSPORT" ]; then
+    TRANSPORT=unknown
+    DEST_PORT=未知
+  else
+    valid_port "$DEST_PORT" || die "配置中的目标端口无效"
+  fi
 }
 
 download
@@ -146,6 +154,8 @@ else
     [ -n "$PORT" ] || die "找不到空闲端口"
   fi
   DEST=${MIO_DEST:-one.one.one.one}
+  TRANSPORT=auto
+  DEST_PORT=443
   [[ "$DEST" =~ ^[a-zA-Z0-9.-]+$ ]] || die "dest 应为主机名"
   keys=$("$tmp/mio" keygen)
   key=$(awk '/^PrivateKey:/{print $2}' <<< "$keys")
@@ -164,6 +174,13 @@ dest_port = 443
 private_key = "$key"
 TOML
 fi
+case "$TRANSPORT" in
+  tcp) PROTOCOLS=TCP ;;
+  udp) PROTOCOLS=UDP ;;
+  auto) PROTOCOLS="TCP + UDP" ;;
+  unknown) PROTOCOLS="旧版本未提供传输模式，请核对 $CONF" ;;
+  *) die "未知传输模式" ;;
+esac
 [[ "$PUBKEY" =~ ^[A-Za-z0-9_-]{43}$ ]] || die "公钥无效"
 [[ "$DEST" =~ ^[a-zA-Z0-9.-]+$ ]] || die "dest 应为主机名"
 id mio >/dev/null 2>&1 || useradd --system --user-group --shell /usr/sbin/nologin mio
@@ -222,7 +239,11 @@ rollback=0
 
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
-  ufw allow "$PORT/tcp" && ufw allow "$PORT/udp" || log "请检查 ufw 规则"
+  for proto in tcp udp; do
+    if [[ "$TRANSPORT" == auto || "$TRANSPORT" == "$proto" ]]; then
+      ufw allow "$PORT/$proto" || log "请检查 ufw 规则"
+    fi
+  done
 fi
 PUBIP=""
 for u in https://api.ipify.org https://ifconfig.me/ip https://ipinfo.io/ip; do
@@ -232,14 +253,24 @@ for u in https://api.ipify.org https://ifconfig.me/ip https://ipinfo.io/ip; do
 done
 PUBIP=${PUBIP:-<服务器IP>}
 NAME="MIO-$(hostname -s)"
-# 仅编码分享链接，配置文件保留原始公钥。
-link_key=${PUBKEY//+/%2B}
-link_key=${link_key//\//%2F}
-link_key=${link_key//=/%3D}
-LINK="mio://$PUBIP:$PORT?dest=$DEST&public_key=$link_key#$NAME"
+# DEST 和无填充 base64url 公钥只含 URI 非保留字符，节点名按字节编码。
+encode_name() {
+  local LC_ALL=C value=$1 i ch n
+  for ((i=0; i<${#value}; i++)); do
+    ch=${value:i:1}
+    case "$ch" in
+      [a-zA-Z0-9._~-]) printf '%s' "$ch" ;;
+      *) printf -v n "%d" "'$ch"; printf '%%%02X' "$((n & 255))" ;;
+    esac
+  done
+}
+LINK="mio://$PUBIP:$PORT?dest=$DEST&public_key=$PUBKEY#$(encode_name "$NAME")"
+
 
 cat > "$tmp/info" <<EOF
 port = $PORT
+transport = $TRANSPORT
+dest_port = $DEST_PORT
 dest = $DEST
 public_key = $PUBKEY
 share_link = $LINK
@@ -247,11 +278,10 @@ EOF
 install -m 600 "$tmp/info" "$INFO"
 
 cat <<EOF
-
 ================ MIO 部署完成 ================
 版本      : mio $("$BIN" version -n)
-监听端口  : $PORT (TCP + UDP, transport=auto 自动升降级 QUIC)
-伪装 dest : $DEST:443
+监听端口  : $PORT ($PROTOCOLS, transport=$TRANSPORT)
+伪装 dest : $DEST:$DEST_PORT
 公钥      : $PUBKEY
 分享链接  : $LINK
 
@@ -261,7 +291,7 @@ cat <<EOF
   socks_listen_port = 10808
   server = "$PUBIP"
   server_port = $PORT
-  transport = "auto"
+  transport = "${TRANSPORT/unknown/auto}"
   dest = "$DEST"
   public_key = "$PUBKEY"
 
@@ -269,7 +299,7 @@ sing-box 出站 (JSON):
   {"type":"mio","tag":"$NAME","server":"$PUBIP","server_port":$PORT,"dest":"$DEST","public_key":"$PUBKEY"}
 
 提醒:
-  1. 云厂商控制台 (GCP/Oracle 安全组) 需放行 $PORT 的 TCP 和 UDP, 缺一不可
+  1. 请按服务端传输模式检查云防火墙和本机端口 $PORT 的放行规则 ($PROTOCOLS)
   2. 公钥即访问凭据, 分享链接不要外传; 泄漏时用 MIO_REGEN=1 换密钥
   3. 常用命令: systemctl status mio | systemctl restart mio | journalctl -u mio -f
   4. 节点信息存于 $INFO; 卸载: bash mio-install.sh uninstall

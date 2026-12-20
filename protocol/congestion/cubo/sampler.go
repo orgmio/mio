@@ -16,6 +16,7 @@ const (
 
 type sentPacketState struct {
 	present        bool
+	mtuProbe       bool
 	sentTime       monotime.Time
 	firstSentTime  monotime.Time
 	deliveredTime  monotime.Time
@@ -107,6 +108,10 @@ func (q *packetQueue) trimFront() {
 	}
 	if q.empty() {
 		q.firstPacket = invalidPacketNumber
+		// 仅释放异常跨度形成的大数组，普通窗口复用原有容量。
+		if len(q.ring) >= maxTrackedQueueSpan {
+			*q = newPacketQueue(initialQueueCapacity)
+		}
 	}
 }
 
@@ -127,7 +132,7 @@ func (q *packetQueue) emplace(pn congestion.PacketNumber, state sentPacketState)
 		return
 	}
 	// 防止对端跳过极大包号区间导致环形缓冲区无界扩张。
-	if pn-q.firstPacket > maxTrackedQueueSpan {
+	if pn-q.firstPacket >= maxTrackedQueueSpan {
 		q.removeUpTo(pn - maxTrackedQueueSpan/2)
 		if q.presentCnt == 0 {
 			q.pushBack(state)
@@ -187,6 +192,7 @@ type rateSample struct {
 	rttUs          int32
 	ackedPkts      uint32
 	losses         int32
+	largestLost    congestion.PacketNumber
 	isAppLimited   bool
 }
 
@@ -219,7 +225,7 @@ func (r *rateSampler) onPacketSent(
 	sentTime monotime.Time,
 	priorInFlight congestion.ByteCount,
 	pn congestion.PacketNumber,
-	size congestion.ByteCount,
+	size, maxDatagramSize congestion.ByteCount,
 	isRetransmittable bool,
 ) {
 	r.lastSentPacket = pn
@@ -231,6 +237,8 @@ func (r *rateSampler) onPacketSent(
 		r.deliveredTime = sentTime
 	}
 	r.queue.emplace(pn, sentPacketState{
+		// quic-go 的批量丢包回调没有探测标志。记录发送时超过当前 MTU 的包。
+		mtuProbe:       size > maxDatagramSize,
 		sentTime:       sentTime,
 		firstSentTime:  r.firstSentTime,
 		deliveredTime:  r.deliveredTime,
@@ -249,10 +257,15 @@ func (r *rateSampler) onCongestionEvent(
 	var rs rateSample
 	rs.intervalUs = -1
 	rs.rttUs = -1
-	rs.losses = int32(len(lostPackets))
+	rs.largestLost = invalidPacketNumber
 
 	for _, lost := range lostPackets {
-		r.queue.take(lost.PacketNumber)
+		state, ok := r.queue.take(lost.PacketNumber)
+		if ok && state.mtuProbe {
+			continue
+		}
+		rs.losses++
+		rs.largestLost = max(rs.largestLost, lost.PacketNumber)
 	}
 
 	var hasAnchor bool

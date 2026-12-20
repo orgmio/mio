@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -14,6 +15,10 @@ import (
 )
 
 func (d *Dialer) dialUDP(ctx context.Context) (net.Conn, *protocol.DatagramMux, uint32, <-chan []byte, func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeLimit)
+	defer cancel()
+	stop := context.AfterFunc(d.ctx, cancel)
+	defer stop()
 	stream, mux, err := d.dialWithMux(ctx, protocol.StreamRequest{UDPAssociate: true})
 	if err != nil {
 		return nil, nil, 0, nil, nil, err
@@ -21,59 +26,97 @@ func (d *Dialer) dialUDP(ctx context.Context) (net.Conn, *protocol.DatagramMux, 
 	if mux == nil {
 		return stream, nil, 0, nil, nil, nil
 	}
-	var idBuf [4]byte
-	if _, err := io.ReadFull(stream, idBuf[:]); err != nil {
+	id, err := readAssociationID(ctx, stream)
+	if err != nil {
 		stream.Close()
 		return nil, nil, 0, nil, nil, err
 	}
-	id := binary.BigEndian.Uint32(idBuf[:])
 	rx, unregister := mux.Register(id)
+	if rx == nil {
+		stream.Close()
+		return nil, nil, 0, nil, nil, errors.New("invalid or unavailable UDP association")
+	}
 	return stream, mux, id, rx, unregister, nil
+}
+
+func readAssociationID(ctx context.Context, stream net.Conn) (uint32, error) {
+	ctx, cancel := context.WithTimeout(ctx, replyTimeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { stream.SetReadDeadline(time.Now()) })
+	var b [4]byte
+	_, err := io.ReadFull(stream, b[:])
+	if !stop() || ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return binary.BigEndian.Uint32(b[:]), err
 }
 
 // ListenUDP 建立 UDP 关联，供调用方在本地选择 IP 端点。
 // WriteTo 接收的地址和 ReadFrom 返回的地址均为 UDP 端点，由 IP 地址和端口组成。
+// QUIC 写超时会结束调用方的等待，已经交给底层的报文仍可能发出。
 func (d *Dialer) ListenUDP(ctx context.Context) (net.PacketConn, error) {
 	stream, mux, assocID, rx, unregister, err := d.dialUDP(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &udpPacketConn{
+	c := &udpPacketConn{
 		stream:     stream,
 		mux:        mux,
 		assocID:    assocID,
 		rx:         rx,
 		unregister: unregister,
 		closed:     make(chan struct{}),
-	}, nil
+	}
+	if mux != nil {
+		go func() {
+			var b [1]byte
+			stream.Read(b[:])
+			c.Close()
+		}()
+	}
+	return c, nil
 }
 
 type udpPacketConn struct {
-	stream     net.Conn
-	mux        *protocol.DatagramMux
-	assocID    uint32
-	rx         <-chan []byte
-	unregister func()
-	closed     chan struct{}
-	closeOnce  sync.Once
-	readMu     sync.Mutex
-	writeMu    sync.Mutex
-	buf        []byte
-	writeBuf   []byte
+	stream                      net.Conn
+	mux                         *protocol.DatagramMux
+	assocID                     uint32
+	rx                          <-chan []byte
+	unregister                  func()
+	closed                      chan struct{}
+	closeOnce                   sync.Once
+	closeErr                    error
+	readDeadline, writeDeadline packetDeadline
+	sends                       chan packetWrite
+	readMu                      sync.Mutex
+	writeMu                     sync.Mutex
+	buf                         []byte
+	writeBuf                    []byte
 }
 
 func (c *udpPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	// 只有 TCP 分帧读取共享流和接收缓冲区。QUIC 每次接收独立的数据报。
+	if c.mux == nil {
+		c.readMu.Lock()
+		defer c.readMu.Unlock()
+	}
 	for {
 		var datagram []byte
 		if c.mux != nil {
+			expired := c.readDeadline.wait()
+			if err := c.check(expired); err != nil {
+				return 0, nil, err
+			}
 			select {
+			case <-expired:
+				return 0, nil, os.ErrDeadlineExceeded
+			case <-c.mux.Done():
+				return 0, nil, net.ErrClosed
 			case <-c.closed:
 				return 0, nil, net.ErrClosed
 			case pkt, ok := <-c.rx:
 				if !ok {
-					return 0, nil, io.EOF
+					return 0, nil, net.ErrClosed
 				}
 				datagram = pkt
 			}
@@ -85,7 +128,7 @@ func (c *udpPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			}
 			datagram, err = protocol.ReadDatagram(&stream, c.buf)
 			if err != nil {
-				stream.closeOnError(err)
+				stream.closeOnError(c, err)
 				return 0, nil, err
 			}
 		}
@@ -115,10 +158,10 @@ func (s *udpStreamIO) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *udpStreamIO) closeOnError(err error) {
+func (s *udpStreamIO) closeOnError(c *udpPacketConn, err error) {
 	var timeout net.Error
 	if s.progress || !errors.As(err, &timeout) || !timeout.Timeout() {
-		s.Conn.Close()
+		c.Close()
 	}
 }
 
@@ -168,14 +211,14 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	copy(packet[protocol.DatagramPrefix:], hdr[:hdrLen])
 	copy(packet[protocol.DatagramPrefix+hdrLen:], p)
 	if c.mux != nil {
-		if err := c.mux.SendInPlace(c.assocID, packet); err != nil {
+		if err := c.sendPacket(packet); err != nil {
 			return 0, err
 		}
 		return len(p), nil
 	}
 	stream := udpStreamIO{Conn: c.stream}
 	if err := protocol.WriteDatagramInPlace(&stream, packet); err != nil {
-		stream.closeOnError(err)
+		stream.closeOnError(c, err)
 		return 0, err
 	}
 	return len(p), nil
@@ -187,10 +230,11 @@ func (c *udpPacketConn) Close() error {
 		if c.unregister != nil {
 			c.unregister()
 		}
+		c.readDeadline.set(time.Time{})
+		c.writeDeadline.set(time.Time{})
+		c.closeErr = c.stream.Close()
 	})
-	return c.stream.Close()
+	return c.closeErr
 }
-func (c *udpPacketConn) LocalAddr() net.Addr                { return c.stream.LocalAddr() }
-func (c *udpPacketConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
-func (c *udpPacketConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
-func (c *udpPacketConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
+
+func (c *udpPacketConn) LocalAddr() net.Addr { return c.stream.LocalAddr() }
