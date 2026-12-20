@@ -34,7 +34,7 @@ type coreState struct {
 	startupGuard, hasRTT, idleRestart, episodeCut, limited, restore bool
 	probeActive, probeOK, draining, restricted, policer             bool
 	measuring, skim, skimDone, refDrained                           bool
-	roundStart, wait, retry, roundSevere                            bool
+	roundStart, wait, retry, roundSevere, recoveryProbe             bool
 }
 
 // ackIn mirrors struct cubo_ack_in.

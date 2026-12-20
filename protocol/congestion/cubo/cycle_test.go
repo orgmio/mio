@@ -191,11 +191,11 @@ func TestSparseLossRefill(t *testing.T) {
 	in.rsIntervalUs, in.rsDelivered, in.delivered, in.ackedSacked = 60000, 500, 510, 10
 	in.caState = caRecovery
 	for _, tc := range []struct {
-		losses               int32
-		lossy                uint32
-		srtt, rtt            uint32
-		policer, ecn         bool
-		wantPace, wantCwnd   uint32
+		losses             int32
+		lossy              uint32
+		srtt, rtt          uint32
+		policer, ecn       bool
+		wantPace, wantCwnd uint32
 	}{
 		{1, 1, 60000, 60000, false, false, 12500000, 750},
 		{6, 1, 60000, 60000, false, false, 10000000, 450},
@@ -374,6 +374,41 @@ func TestCautiousRecoveryProbeAndLowBDPFloor(t *testing.T) {
 	}
 	if out.cwnd < 100 {
 		t.Fatalf("cautious recovery probe cwnd=%d want >= 100", out.cwnd)
+	}
+
+	// Recovery spans many ACKs. An ACK without a new loss must not
+	// discard the probe before any of its packets could return.
+	in.nowUs += 1000
+	in.cwnd = out.cwnd
+	in.delivered += in.ackedSacked
+	c.onAck(&p, &in, &out)
+	if !c.probeActive || out.pacingRate != wantPace {
+		t.Fatalf("recovery probe cancelled on ordinary ACK: active=%v pace=%d", c.probeActive, out.pacingRate)
+	}
+	for _, event := range []string{"loss", "ECN", "timeout", "limited", "rwnd", "open", "idle", "elapsed"} {
+		next, ack := *c, in
+		switch event {
+		case "loss":
+			ack.rsLosses = 1
+		case "ECN":
+			ack.ecnInRecovery = true
+		case "timeout":
+			ack.caState = caLoss
+		case "limited":
+			ack.isAppLimited = true
+		case "rwnd":
+			ack.isRwndLimited = true
+		case "open":
+			ack.caState = caOpen
+		case "idle":
+			next.idleRestart = true
+		case "elapsed":
+			ack.nowUs = next.phaseStartUs + uint64(next.minRTTUs)
+		}
+		next.onAck(&p, &ack, &out)
+		if next.probeActive {
+			t.Fatalf("recovery probe did not stop on %s", event)
+		}
 	}
 
 	// 2. Low-BDP (< 8 pkts) probe pacing floor and cwnd floor.

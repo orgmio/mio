@@ -11,6 +11,7 @@ func (c *coreState) cruise(now uint64, rounds uint32) {
 	c.phase = phaseActiveProbe
 	c.probeActive, c.probeOK, c.draining, c.skim, c.refDrained = false, false, false, false, false
 	c.wait = true
+	c.recoveryProbe = false
 	c.phaseStartUs, c.waitRounds = now, rounds
 	c.targetRate = c.maxBW.get()
 }
@@ -96,6 +97,16 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		}
 		return
 	}
+	// Recovery spans multiple ACKs. Only the bounded recovery probe
+	// may survive ordinary ACKs, and only for one minimum RTT.
+	if c.recoveryProbe && c.probeActive && !c.idleRestart {
+		if in.caState == caRecovery && in.rsLosses <= 0 && !severe &&
+			!blocked && c.queued > 0 && elapsed < r {
+			return
+		}
+		c.cruise(now, 1)
+		return
+	}
 	if loss || blocked || c.idleRestart {
 		c.step = 0
 		if c.idleRestart {
@@ -115,11 +126,12 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 			c.armMeasurement(in.delivered)
 		}
 	}
-	if c.wait && !c.probeActive && in.caState == caRecovery && c.queued > 0 && !severe &&
+	if c.wait && !c.probeActive && in.caState == caRecovery && c.queued > 0 && !severe && in.rsLosses <= 0 &&
 		elapsed >= uint64(c.waitRounds)*r && d > 0 &&
 		(in.cwnd < bdp || (in.packetsInFlight <= bdp && 100*uint64(d) < 92*uint64(bw))) {
 		// Allow cautious 1.15x capacity recovery probe when under-utilizing under sparse loss.
 		c.wait = false
+		c.recoveryProbe = true
 		c.probeActive, c.phaseStartUs, c.safeRate, c.probeDelivered = true, now, bw, in.delivered
 		return
 	}
