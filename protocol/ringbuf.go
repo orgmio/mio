@@ -2,43 +2,58 @@ package protocol
 
 import "sync"
 
-const (
-	ringInitCap     = 32 << 10  // 32 KiB
-	ringRetainedCap = 256 << 10 // 256 KiB: 空闲流最多保留的容量，超出部分归还缓冲池
-	ringPoolMaxCap  = 1 << 20   // 1 MiB
-)
+const ringRetainedCap = 256 << 10
 
+// 按容量分池，最大档位覆盖单流窗口。池中存放数组指针，归还切片时
+// 不必为切片头分配内存，环形缓冲仍可直接使用原切片读写。
 var (
-	pool64K  = sync.Pool{New: func() any { b := make([]byte, 64<<10); return &b }}
-	pool256K = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
-	pool1M   = sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
+	pool64K  = sync.Pool{New: func() any { return new([64 << 10]byte) }}
+	pool256K = sync.Pool{New: func() any { return new([256 << 10]byte) }}
+	pool1M   = sync.Pool{New: func() any { return new([1 << 20]byte) }}
+	pool2M   = sync.Pool{New: func() any { return new([2 << 20]byte) }}
+	pool4M   = sync.Pool{New: func() any { return new([4 << 20]byte) }}
+	pool8M   = sync.Pool{New: func() any { return new([8 << 20]byte) }}
+	pool16M  = sync.Pool{New: func() any { return new([StreamWindow]byte) }}
 )
 
 func getRingBuf(minCap int) []byte {
 	switch {
 	case minCap <= 64<<10:
-		return (*pool64K.Get().(*[]byte))[:64<<10]
+		return pool64K.Get().(*[64 << 10]byte)[:]
 	case minCap <= 256<<10:
-		return (*pool256K.Get().(*[]byte))[:256<<10]
+		return pool256K.Get().(*[256 << 10]byte)[:]
 	case minCap <= 1<<20:
-		return (*pool1M.Get().(*[]byte))[:1<<20]
+		return pool1M.Get().(*[1 << 20]byte)[:]
+	case minCap <= 2<<20:
+		return pool2M.Get().(*[2 << 20]byte)[:]
+	case minCap <= 4<<20:
+		return pool4M.Get().(*[4 << 20]byte)[:]
+	case minCap <= 8<<20:
+		return pool8M.Get().(*[8 << 20]byte)[:]
+	case minCap <= StreamWindow:
+		return pool16M.Get().(*[StreamWindow]byte)[:]
 	default:
 		return make([]byte, minCap)
 	}
 }
 
 func putRingBuf(b []byte) {
-	c := cap(b)
-	switch c {
+	b = b[:cap(b)]
+	switch len(b) {
 	case 64 << 10:
-		b = b[:c]
-		pool64K.Put(&b)
+		pool64K.Put((*[64 << 10]byte)(b))
 	case 256 << 10:
-		b = b[:c]
-		pool256K.Put(&b)
+		pool256K.Put((*[256 << 10]byte)(b))
 	case 1 << 20:
-		b = b[:c]
-		pool1M.Put(&b)
+		pool1M.Put((*[1 << 20]byte)(b))
+	case 2 << 20:
+		pool2M.Put((*[2 << 20]byte)(b))
+	case 4 << 20:
+		pool4M.Put((*[4 << 20]byte)(b))
+	case 8 << 20:
+		pool8M.Put((*[8 << 20]byte)(b))
+	case StreamWindow:
+		pool16M.Put((*[StreamWindow]byte)(b))
 	}
 }
 
@@ -53,17 +68,7 @@ func (r *ringBuffer) Len() int { return r.size }
 func (r *ringBuffer) Cap() int { return len(r.buf) }
 
 func (r *ringBuffer) grow(need int) {
-	target := max(ringInitCap, len(r.buf)*2, r.size+need)
-	// 对齐到池化档位，减少额外分配与碎片。
-	switch {
-	case target <= 64<<10:
-		target = 64 << 10
-	case target <= 256<<10:
-		target = 256 << 10
-	case target <= 1<<20:
-		target = 1 << 20
-	}
-	next := getRingBuf(target)
+	next := getRingBuf(max(len(r.buf)*2, r.size+need))
 	if r.size > 0 {
 		s1, s2 := r.slices()
 		n := copy(next, s1)

@@ -188,3 +188,48 @@ func TestSlowDownloadIsTimeout(t *testing.T) {
 		t.Fatal(rate, err)
 	}
 }
+
+func TestQualityAcrossTransfers(t *testing.T) {
+	for _, upload := range []bool{false, true} {
+		for _, overlap := range []bool{false, true} {
+			var s quicSession
+			var q linkQuality
+			sample := func(n uint64) bool {
+				stats := quic.ConnectionStats{BytesReceived: n, BytesSent: n / 40}
+				if upload {
+					stats.BytesReceived, stats.BytesSent = stats.BytesSent, stats.BytesReceived
+				}
+				return s.observeQuality(&q, quic.ConnectionStats{}, stats)
+			}
+			s.streamStarted()
+			sample(37_500_000)
+			if overlap {
+				s.streamStarted()
+			}
+			s.streamEnded()
+			if !overlap {
+				s.streamStarted()
+			}
+			for i := 1; i <= 6; i++ {
+				if got := sample(1_250_000); got != (overlap && i >= 5) {
+					t.Fatalf("upload=%v overlap=%v sample=%d probe=%v", upload, overlap, i, got)
+				}
+			}
+			s.streamEnded()
+		}
+	}
+}
+
+func TestQualityAcrossBusyShortStreams(t *testing.T) {
+	var s quicSession
+	var q linkQuality
+	for i := 1; i <= 5; i++ {
+		s.streamStarted()
+		s.streamEnded()
+		// Even successive short transfers must detect sustained loss.
+		cur := quic.ConnectionStats{BytesReceived: 350 << 10, PacketsSent: 100, PacketsLost: 20}
+		if s.observeQuality(&q, quic.ConnectionStats{}, cur) != (i == 5) {
+			t.Fatalf("loss sample %d", i)
+		}
+	}
+}

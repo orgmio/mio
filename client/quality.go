@@ -188,6 +188,18 @@ func probeTimeout(err error) bool {
 	return errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 }
 
+func (s *quicSession) observeQuality(q *linkQuality, prev, cur quic.ConnectionStats) bool {
+	if !s.wentIdle.Swap(false) {
+		return q.observe(prev, cur)
+	}
+	// 全部业务流结束后，新流的带宽需求可能不同。跨越边界的样本含有旧流的
+	// 尾部数据，不用它建立新峰值，仍然检测丢包、排队和静默。
+	q.down.peak, q.up.peak = 0, 0
+	bad := q.observe(prev, cur)
+	q.down.peak, q.up.peak = 0, 0
+	return bad
+}
+
 func (d *Dialer) monitorQUIC(s *quicSession) {
 	ctx := s.conn.Context()
 	ticker := time.NewTicker(sampleInterval)
@@ -205,7 +217,7 @@ func (d *Dialer) monitorQUIC(s *quicSession) {
 		}
 		cur := s.conn.ConnectionStats()
 		slog.Debug("outbound/mio: QUIC sample", "rx_bytes", cur.BytesReceived-prev.BytesReceived, "tx_bytes", cur.BytesSent-prev.BytesSent, "rtt", cur.SmoothedRTT)
-		bad := quality.observe(prev, cur)
+		bad := s.observeQuality(&quality, prev, cur)
 		prev = cur
 		if !s.degraded && quality.selected().bad == 0 {
 			retry = 0

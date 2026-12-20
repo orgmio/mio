@@ -88,6 +88,7 @@ type udpPacketConn struct {
 	closeErr                    error
 	readDeadline, writeDeadline packetDeadline
 	sends                       chan packetWrite
+	writeResult                 chan error
 	readMu                      sync.Mutex
 	writeMu                     sync.Mutex
 	buf                         []byte

@@ -127,7 +127,11 @@ func (c *udpPacketConn) sendPacket(packet []byte) error {
 		c.sends = make(chan packetWrite)
 		go c.sendLoop()
 	}
-	w := packetWrite{packet, make(chan error, 1)}
+	// writeMu 串行化提交和等待。只有收到本次结果后才能复用通道。
+	if c.writeResult == nil {
+		c.writeResult = make(chan error, 1)
+	}
+	w := packetWrite{packet, c.writeResult}
 	select {
 	case <-c.closed:
 		return net.ErrClosed
@@ -141,13 +145,14 @@ func (c *udpPacketConn) sendPacket(packet []byte) error {
 	case err := <-w.result:
 		return err
 	case <-c.closed:
-		c.writeBuf = nil
+		c.writeBuf, c.writeResult = nil, nil
 		return net.ErrClosed
 	case <-c.mux.Done():
-		c.writeBuf = nil
+		c.writeBuf, c.writeResult = nil, nil
 		return net.ErrClosed
 	case <-expired:
-		c.writeBuf = nil
+		// 已提交的发送可能稍后才返回，丢弃它的缓冲和结果通道。
+		c.writeBuf, c.writeResult = nil, nil
 		return os.ErrDeadlineExceeded
 	}
 }

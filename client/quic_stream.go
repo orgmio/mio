@@ -19,7 +19,17 @@ func (s *quicSession) dialStream(ctx context.Context, request protocol.StreamReq
 }
 
 func (s *quicSession) requestOnStream(ctx context.Context, stream *quic.Stream, request protocol.StreamRequest, early bool) (net.Conn, error) {
-	conn := protocol.NewStreamConn(stream, func() { stream.CancelRead(0) }, s.conn.LocalAddr(), s.conn.RemoteAddr())
+	app := !request.ProbeEarlyTCP && !request.ProbeDownload
+	if app {
+		s.streamStarted()
+	}
+	closeRead := func() {
+		stream.CancelRead(0)
+		if app {
+			s.streamEnded()
+		}
+	}
+	conn := protocol.NewStreamConn(stream, closeRead, s.conn.LocalAddr(), s.conn.RemoteAddr())
 	stop := context.AfterFunc(ctx, func() {
 		stream.CancelRead(0)
 		stream.CancelWrite(0)
@@ -35,7 +45,7 @@ func (s *quicSession) requestOnStream(ctx context.Context, stream *quic.Stream, 
 		err = protocol.ReadReply(conn)
 	}
 	if !stop() || ctx.Err() != nil {
-		stream.CancelRead(0)
+		closeRead()
 		stream.CancelWrite(0)
 		return nil, ctx.Err()
 	}

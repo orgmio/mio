@@ -110,6 +110,14 @@ func TestPacketBlockedWrite(t *testing.T) {
 			if b[len(b)-1] != want {
 				t.Fatal("overwritten packet")
 			}
+			if want == 1 {
+				synctest.Wait()
+				select {
+				case <-result:
+					t.Fatal("second write consumed the timed-out write's result")
+				default:
+				}
+			}
 		}
 		if err := <-result; err != nil {
 			t.Fatal(err)
@@ -293,4 +301,33 @@ func TestPacketTCPFramingTimeout(t *testing.T) {
 			t.Fatal("partial frame timeout left stream open")
 		}
 	})
+}
+
+type discardDatagrams struct{ packetTransport }
+
+func (*discardDatagrams) SendDatagram([]byte) error { return nil }
+
+func BenchmarkPacketWriteTo(b *testing.B) {
+	c := &udpPacketConn{mux: protocol.NewDatagramMux(&discardDatagrams{}), closed: make(chan struct{}), assocID: 1}
+	defer close(c.closed)
+	p := make([]byte, 1200)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.WriteTo(p, packetAddr); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestPacketWriteToAllocs(t *testing.T) {
+	c := &udpPacketConn{mux: protocol.NewDatagramMux(&discardDatagrams{}), closed: make(chan struct{}), assocID: 1}
+	defer close(c.closed)
+	p := make([]byte, 1200)
+	if got := testing.AllocsPerRun(100, func() {
+		if _, err := c.WriteTo(p, packetAddr); err != nil {
+			t.Fatal(err)
+		}
+	}); got != 0 {
+		t.Fatalf("allocations per packet: %g", got)
+	}
 }

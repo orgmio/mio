@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/apernet/quic-go"
 
@@ -21,6 +22,17 @@ type quicSession struct {
 	closeOnce sync.Once
 	early     earlySupport
 	degraded  bool // guarded by Dialer.mu
+
+	appStreams atomic.Int64
+	wentIdle   atomic.Bool
+}
+
+func (s *quicSession) streamStarted() { s.appStreams.Add(1) }
+
+func (s *quicSession) streamEnded() {
+	if s.appStreams.Add(-1) == 0 {
+		s.wentIdle.Store(true)
+	}
 }
 
 func (s *quicSession) Close() {
