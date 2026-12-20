@@ -3,6 +3,7 @@ package protocol
 import (
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -17,9 +18,13 @@ type Stream interface {
 // StreamConn 把 QUIC 流适配成 net.Conn，CloseWrite 只关闭发送方向。
 type StreamConn struct {
 	Stream
-	cancelRead func()
-	local      net.Addr
-	remote     net.Addr
+	cancelRead  func()
+	writeMu     sync.Mutex
+	deadlineMu  sync.Mutex
+	closed      bool // guarded by deadlineMu
+	writeClosed bool // guarded by writeMu
+	local       net.Addr
+	remote      net.Addr
 }
 
 func NewStreamConn(s Stream, cancelRead func(), local, remote net.Addr) *StreamConn {
@@ -29,9 +34,52 @@ func NewStreamConn(s Stream, cancelRead func(), local, remote net.Addr) *StreamC
 func (c *StreamConn) LocalAddr() net.Addr  { return c.local }
 func (c *StreamConn) RemoteAddr() net.Addr { return c.remote }
 
-func (c *StreamConn) CloseWrite() error { return c.Stream.Close() }
+func (c *StreamConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeClosed {
+		return 0, net.ErrClosed
+	}
+	return c.Stream.Write(p)
+}
+
+func (c *StreamConn) CloseWrite() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeClosed {
+		return nil
+	}
+	c.writeClosed = true
+	return c.Stream.Close()
+}
+
+func (c *StreamConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	return c.Stream.SetWriteDeadline(t)
+}
+
+func (c *StreamConn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	return c.Stream.SetDeadline(t)
+}
 
 func (c *StreamConn) Close() error {
-	c.cancelRead()
-	return c.Stream.Close()
+	// Interrupt flow-control-blocked writes before waiting for the writer.
+	// A concurrent deadline reset must not undo this interruption.
+	c.deadlineMu.Lock()
+	if !c.closed {
+		c.closed = true
+		c.cancelRead()
+		c.Stream.SetWriteDeadline(time.Now())
+	}
+	c.deadlineMu.Unlock()
+	return c.CloseWrite()
 }

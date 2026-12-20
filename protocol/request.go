@@ -10,13 +10,15 @@ import (
 )
 
 const (
-	udpAssociate  = 0
-	addrIPv4      = 1
-	probeEarlyTCP = 2
-	addrDomain    = 3
-	addrIPv6      = 4
-	probeDownload = 5
-	ProbeSize     = 512 << 10
+	udpAssociate            = 0
+	addrIPv4                = 1
+	probeEarlyTCP           = 2
+	addrDomain              = 3
+	addrIPv6                = 4
+	probeDownload           = 5
+	ProbeSize               = 512 << 10
+	ProbeStartDownload byte = 1
+	ProbeStartUpload   byte = 2
 
 	replyOK   byte = 0
 	replyFail byte = 1

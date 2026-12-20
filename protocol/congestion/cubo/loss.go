@@ -23,14 +23,17 @@ func (c *coreState) undoCwnd(cwnd, prior uint32) uint32 {
 func (c *coreState) canProbeLoss(in *ackIn) bool {
 	if in.caState != caRecovery || in.ecnInRecovery || c.shrinkBW != 0 || c.queued != 0 ||
 		in.isAppLimited || in.isRwndLimited || in.ackedSacked == 0 ||
-		in.rsRTTUs <= 0 || uint32(in.rsRTTUs) > c.minRTTUs+c.minRTTUs/20 {
+		in.rsRTTUs <= 0 || !c.hasRTT {
 		return false
 	}
-	if c.phase == phaseFastStart || c.lossy >= 2 {
+	flat := uint32(in.rsRTTUs) <= c.minRTTUs+c.minRTTUs/20
+	if flat && (c.phase == phaseFastStart || c.lossy >= 2) {
 		return true
 	}
-	// Refill one round earlier only for sparse loss on an uncongested path.
+	// A modest RTT shift can persist across recovery rounds. Allow a
+	// bounded refill only for sparse loss without a queue or rate cut.
 	return c.phase == phaseActiveProbe && c.lossy > 0 && !c.policer &&
 		!c.restricted && !c.draining && in.srttUs > 0 &&
-		in.srttUs <= c.minRTTUs+c.minRTTUs/10 && 100*c.roundLosses <= c.bdpPkts(in.mss)
+		in.srttUs <= c.minRTTUs+c.minRTTUs/10 && !c.isAckQueued(in) &&
+		100*c.roundLosses <= c.bdpPkts(in.mss)
 }

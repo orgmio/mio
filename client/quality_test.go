@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -26,14 +27,14 @@ func TestLinkQuality(t *testing.T) {
 		{"fast", 6 << 20, 30, 0, time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := linkQuality{peak: tc.peak}
+			q := linkQuality{down: directionQuality{peak: tc.peak}}
 			cur := quic.ConnectionStats{BytesReceived: tc.rx, PacketsSent: 100, PacketsLost: tc.lost, MinRTT: 100 * time.Millisecond, SmoothedRTT: tc.rtt}
 			for i := 1; i <= 5; i++ {
 				if q.observe(quic.ConnectionStats{}, cur) != (i == 5 && tc.want) {
 					t.Fatalf("window %d", i)
 				}
 			}
-			if q.observe(cur, cur) || q.bad != 0 {
+			if q.observe(cur, cur) || q.down.bad != 0 {
 				t.Fatal("idle window did not reset streak")
 			}
 		})
@@ -97,5 +98,93 @@ func BenchmarkDegradedProbe(b *testing.B) {
 	d := Dialer{ctx: b.Context(), quic: &quicSession{degraded: true}}
 	for b.Loop() {
 		d.startProbe(false)
+	}
+}
+
+func TestBroadbandCollapse(t *testing.T) {
+	q := linkQuality{down: directionQuality{peak: 37_500_000}}
+	for i := 0; i < 5; i++ {
+		if q.observe(quic.ConnectionStats{}, quic.ConnectionStats{BytesReceived: 1_250_000}) != (i == 4) {
+			t.Fatal("missed sustained broadband collapse")
+		}
+	}
+}
+
+func TestUploadAndIdle(t *testing.T) {
+	var q linkQuality
+	q.observe(quic.ConnectionStats{}, quic.ConnectionStats{BytesSent: 6_250_000})
+	for i := 0; i < 5; i++ {
+		bad := q.observe(quic.ConnectionStats{}, quic.ConnectionStats{BytesReceived: 3_000_000, BytesSent: 400_000})
+		if bad != (i == 4) {
+			t.Fatal("upload collapse", i)
+		}
+	}
+	if !q.upload || q.selected().bytes != 2_000_000 {
+		t.Fatal("wrong upload baseline")
+	}
+	for range 5 {
+		if q.observe(quic.ConnectionStats{}, quic.ConnectionStats{}) {
+			t.Fatal("idle triggered throughput comparison")
+		}
+	}
+	if q.silent != 5 {
+		t.Fatal("missing liveness check")
+	}
+}
+
+func TestConfirmTCP(t *testing.T) {
+	for _, tc := range []struct {
+		timeouts int
+		want     bool
+	}{{0, false}, {1, false}, {2, true}} {
+		calls := 0
+		got := confirmTCP(t.Context(), func() (bool, bool) { calls++; return false, calls <= tc.timeouts })
+		if got != tc.want || calls != min(tc.timeouts+1, 2) {
+			t.Fatalf("timeouts=%d got=%v calls=%d", tc.timeouts, got, calls)
+		}
+	}
+}
+
+func TestUploadProbeRate(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	go func() {
+		defer s.Close()
+		var b [1]byte
+		if _, err := io.ReadFull(s, b[:]); err != nil || b[0] != protocol.ProbeStartUpload {
+			return
+		}
+		protocol.WriteReply(s, true)
+		if _, err := io.CopyN(io.Discard, s, protocol.ProbeSize); err == nil {
+			protocol.WriteReply(s, true)
+		}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	if err := prepareUpload(c, deadline); err != nil {
+		t.Fatal(err)
+	}
+	if rate, err := probeRate(c, deadline, true); err != nil || rate <= 0 {
+		t.Fatal(rate, err)
+	}
+}
+
+func TestUnsupportedUploadIsNotTimeout(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	go func() { var b [1]byte; s.Read(b[:]); s.Close() }()
+	err := prepareUpload(c, time.Now().Add(time.Second))
+	if err == nil || probeTimeout(err) {
+		t.Fatal("legacy peer mistaken for timeout", err)
+	}
+}
+
+func TestSlowDownloadIsTimeout(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+	go func() { var b [1]byte; s.Read(b[:]) }()
+	rate, err := probeRate(c, time.Now().Add(20*time.Millisecond), false)
+	if rate != 0 || !probeTimeout(err) {
+		t.Fatal(rate, err)
 	}
 }

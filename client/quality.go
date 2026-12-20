@@ -2,9 +2,11 @@ package client
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -13,11 +15,36 @@ import (
 
 const sampleInterval = time.Second
 
+type directionQuality struct {
+	peak, bytes uint64
+	bad         int
+}
+
+func (d *directionQuality) sample(n, other uint64, impaired bool) {
+	d.peak = d.peak * 59 / 60
+	// Avoid triggering on the small reverse flow of ACKs and keepalives.
+	if n > 0 && n >= other/16 && (n >= 1024 || impaired || d.bad > 0) {
+		d.peak = max(d.peak, n)
+		if n*4 < d.peak || (impaired && n < 512<<10) {
+			d.bad++
+			d.bytes += n
+			return
+		}
+	}
+	d.bad, d.bytes = 0, 0
+}
+
 type linkQuality struct {
-	peak  uint64
-	bad   int
-	bytes uint64
-	good  int
+	down, up       directionQuality
+	good, silent   int
+	active, upload bool
+}
+
+func (q *linkQuality) selected() *directionQuality {
+	if q.upload {
+		return &q.up
+	}
+	return &q.down
 }
 
 func probeDelay(previous time.Duration) time.Duration {
@@ -31,17 +58,19 @@ func (q *linkQuality) observe(prev, cur quic.ConnectionStats) bool {
 	lost := max(cur.PacketsLost, prev.PacketsLost) - prev.PacketsLost
 	congested := sent >= 11 && lost*10 >= sent
 	delayed := cur.MinRTT > 0 && cur.SmoothedRTT > max(3*cur.MinRTT, cur.MinRTT+150*time.Millisecond)
-	if rx >= 32<<10 {
-		q.peak = max(rx, q.peak*59/60)
+	tx := cur.BytesSent - prev.BytesSent
+	q.down.sample(rx, tx, congested || delayed)
+	q.up.sample(tx, rx, congested || delayed)
+	if max(rx, tx) >= 1024 {
+		q.active = true
+		q.silent = 0
+	} else if q.active {
+		q.silent++
 	}
-	if rx >= 32<<10 && rx < 512<<10 && (congested || delayed || rx*4 < q.peak) {
-		q.bad++
-		q.bytes += rx
-	} else {
-		q.bad = 0
-		q.bytes = 0
+	if max(rx, tx) > 0 {
+		q.upload = q.up.bad > q.down.bad || (q.up.bad == q.down.bad && tx > rx)
 	}
-	return q.bad >= 5
+	return max(q.down.bad, q.up.bad) >= 5
 }
 
 func probeLink(ctx context.Context, timeout time.Duration, dial func(context.Context, protocol.StreamRequest) (net.Conn, error)) bool {
@@ -55,46 +84,108 @@ func probeLink(ctx context.Context, timeout time.Duration, dial func(context.Con
 	return true
 }
 
-// Start both downloads after setup so a cold TCP handshake does not skew the rates.
-func downloadRate(conn net.Conn, deadline time.Time) int64 {
-	if conn.SetDeadline(deadline) != nil {
-		return 0
+// The upload handshake is optional. Older servers close the probe stream.
+func prepareUpload(conn net.Conn, deadline time.Time) error {
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	_, err := conn.Write([]byte{protocol.ProbeStartUpload})
+	if err != nil {
+		return err
+	}
+	return protocol.ReadReply(conn)
+}
+
+func probeRate(conn net.Conn, deadline time.Time, upload bool) (int64, error) {
+	if err := conn.SetDeadline(deadline); err != nil {
+		return 0, err
 	}
 	start := time.Now()
-	if _, err := conn.Write([]byte{1}); err != nil {
-		return 0
+	if upload {
+		var block [16 << 10]byte
+		for sent := 0; sent < protocol.ProbeSize; sent += len(block) {
+			if _, err := conn.Write(block[:]); err != nil {
+				return 0, err
+			}
+		}
+		if err := protocol.ReadReply(conn); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, err := conn.Write([]byte{protocol.ProbeStartDownload}); err != nil {
+			return 0, err
+		}
+		if _, err := io.CopyN(io.Discard, conn, protocol.ProbeSize); err != nil {
+			return 0, err
+		}
 	}
-	if _, err := io.CopyN(io.Discard, conn, protocol.ProbeSize); err != nil {
-		return 0
-	}
-	return int64(protocol.ProbeSize / time.Since(start).Seconds())
+	return int64(protocol.ProbeSize / time.Since(start).Seconds()), nil
 }
 
 func preferTCP(tcp, udp, baseline int64) bool {
 	return udp > 0 && tcp*4 >= max(udp, baseline)*5
 }
 
-func (d *Dialer) fasterTCP(ctx context.Context, s *quicSession, baseline int64) bool {
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
+// Require two consecutive QUIC timeouts with successful TCP transfers.
+// An unsupported probe, local cancellation or failed TCP is inconclusive.
+func confirmTCP(ctx context.Context, compare func() (bool, bool)) bool {
+	for attempt := 0; attempt < 2; attempt++ {
+		faster, timeout := compare()
+		if ctx.Err() != nil {
+			return false
+		}
+		if !timeout {
+			return faster
+		}
+	}
+	return true
+}
+
+func (d *Dialer) compareRates(ctx context.Context, s *quicSession, baseline int64, upload bool) (faster, timeout bool) {
+	// Warm up TCP before starting the server's bounded probe window.
+	warm, cancelWarm := context.WithTimeout(ctx, 4*time.Second)
+	_, warmErr := d.tcp.session(warm)
+	cancelWarm()
+	if warmErr != nil {
+		return false, false
+	}
 	req := protocol.StreamRequest{ProbeDownload: true}
-	tcp, err := d.tcp.dial(ctx, req, false)
+	udpCtx, stop := context.WithTimeout(ctx, 4*time.Second)
+	defer stop()
+	udp, udpErr := s.dialStream(udpCtx, req)
+	if udpErr == nil {
+		defer udp.Close()
+		if upload {
+			udpErr = prepareUpload(udp, time.Now().Add(4*time.Second))
+		}
+	}
+	if ctx.Err() != nil || (udpErr != nil && !probeTimeout(udpErr)) {
+		return false, false
+	}
+	setup, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	tcp, err := d.tcp.dial(setup, req, false)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer tcp.Close()
-	udp, err := s.dialStream(ctx, req)
-	if err != nil {
-		return false
+	if upload && prepareUpload(tcp, time.Now().Add(4*time.Second)) != nil {
+		return false, false
 	}
-	defer udp.Close()
 	deadline := time.Now().Add(4 * time.Second)
 	result := make(chan int64, 1)
-	go func() { result <- downloadRate(tcp, deadline) }()
-	udpRate := downloadRate(udp, deadline)
+	go func() { rate, _ := probeRate(tcp, deadline, upload); result <- rate }()
+	var udpRate int64
+	if udpErr == nil {
+		udpRate, udpErr = probeRate(udp, deadline, upload)
+	}
 	tcpRate := <-result
-	slog.Debug("outbound/mio: download probe", "tcp_Bps", tcpRate, "quic_Bps", udpRate, "baseline_Bps", baseline)
-	return preferTCP(tcpRate, udpRate, baseline)
+	slog.Debug("outbound/mio: throughput probe", "upload", upload, "tcp_Bps", tcpRate, "quic_Bps", udpRate, "baseline_Bps", baseline, "err", udpErr)
+	return preferTCP(tcpRate, udpRate, baseline), tcpRate > 0 && probeTimeout(udpErr)
+}
+
+func probeTimeout(err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (d *Dialer) monitorQUIC(s *quicSession) {
@@ -113,9 +204,10 @@ func (d *Dialer) monitorQUIC(s *quicSession) {
 		case <-ticker.C:
 		}
 		cur := s.conn.ConnectionStats()
+		slog.Debug("outbound/mio: QUIC sample", "rx_bytes", cur.BytesReceived-prev.BytesReceived, "tx_bytes", cur.BytesSent-prev.BytesSent, "rtt", cur.SmoothedRTT)
 		bad := quality.observe(prev, cur)
 		prev = cur
-		if !s.degraded && quality.bad == 0 {
+		if !s.degraded && quality.selected().bad == 0 {
 			retry = 0
 		}
 		if time.Now().Before(next) {
@@ -133,15 +225,29 @@ func (d *Dialer) monitorQUIC(s *quicSession) {
 				continue
 			}
 		} else {
-			if !bad {
+			if !bad && quality.silent < 5 {
 				continue
 			}
-			faster := d.fasterTCP(ctx, s, int64(quality.bytes/uint64(quality.bad)))
+			// A quiet session gets one small liveness check, never a bandwidth
+			// comparison merely because a transfer ended.
+			if !bad {
+				quality.active = false
+				quality.silent = 0
+				if probeLink(ctx, max(time.Second, 3*cur.MinRTT), s.dialStream) {
+					prev = s.conn.ConnectionStats()
+					ticker.Reset(sampleInterval)
+					continue
+				}
+			}
+			direction := quality.selected()
+			baseline := int64(direction.bytes / uint64(max(1, direction.bad)))
+			faster := confirmTCP(ctx, func() (bool, bool) { return d.compareRates(ctx, s, baseline, quality.upload) })
 			// Exclude probe traffic and partial windows from the next decision.
 			prev = s.conn.ConnectionStats()
 			ticker.Reset(sampleInterval)
 			if !faster {
-				quality.bad, quality.bytes = 0, 0
+				quality.down.bad, quality.down.bytes = 0, 0
+				quality.up.bad, quality.up.bytes = 0, 0
 				retry = probeDelay(retry)
 				next = time.Now().Add(retry)
 				continue

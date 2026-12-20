@@ -37,7 +37,19 @@ func (s *Server) proxyWithMux(ctx context.Context, conn net.Conn, mux *protocol.
 			return
 		}
 		var start [1]byte
-		if _, err := io.ReadFull(conn, start[:]); err == nil && start[0] == 1 {
+		if _, err := io.ReadFull(conn, start[:]); err != nil {
+			return
+		}
+		switch start[0] {
+		case protocol.ProbeStartUpload:
+			// Confirm support before the client sends data, then acknowledge delivery.
+			if protocol.WriteReply(conn, true) != nil {
+				return
+			}
+			if _, err := io.CopyN(io.Discard, conn, protocol.ProbeSize); err == nil {
+				protocol.WriteReply(conn, true)
+			}
+		case protocol.ProbeStartDownload:
 			var block [16 << 10]byte
 			for sent := 0; sent < protocol.ProbeSize; sent += len(block) {
 				if _, err := conn.Write(block[:]); err != nil {

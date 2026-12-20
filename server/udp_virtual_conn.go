@@ -26,6 +26,7 @@ type virtualConn struct {
 	done chan struct{}
 	once sync.Once
 
+	queueDrops   atomic.Uint64
 	deadlineNano atomic.Int64
 	mu           sync.Mutex
 	deadline     time.Time
@@ -56,6 +57,7 @@ func (v *virtualConn) push(p *udpPacket) bool {
 	case v.in <- p:
 		return true
 	default:
+		v.queueDrops.Add(1)
 		return false
 	}
 }

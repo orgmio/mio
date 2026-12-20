@@ -19,22 +19,28 @@ func TestSenderRecoversAfterCapacityDip(t *testing.T) {
 		{"burst", 0, 800 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			simulateCapacityDip(t, tc.queueLimit, tc.lossUntil, 50*time.Millisecond, 12*time.Millisecond, 8, 50)
+			simulateCapacityDip(t, tc.queueLimit, tc.lossUntil, 50*time.Millisecond, 12*time.Millisecond, 8, 50, 310, 0)
 		})
 	}
 }
 
 func TestLossyWANRecovery(t *testing.T) {
-	simulateCapacityDip(t, 0, 7*time.Second, 120*time.Millisecond, 45*time.Millisecond, 4, 20)
+	simulateCapacityDip(t, 0, 7*time.Second, 120*time.Millisecond, 45*time.Millisecond, 4, 20, 310, 0)
 }
 
-func simulateCapacityDip(t *testing.T, queueLimit, lossUntil, rtt, ackDelay time.Duration, delayEvery, lossEvery congestion.PacketNumber) {
-	const (
-		mss        = 1250
-		capMbps    = 310
-		capBps     = capMbps * 125_000
-		dip56Bps   = 56 * 125_000
-		peak130Bps = 130 * 125_000
+func TestWANRecoveryAfterDelayShift(t *testing.T) {
+	// A persistent 10% increase in path delay overlaps 0.5% independent loss.
+	for _, capacity := range []uint64{300, 50} {
+		simulateCapacityDip(t, 0, 7*time.Second, 100*time.Millisecond, 10*time.Millisecond, 1, 200, capacity, 580*time.Millisecond)
+	}
+}
+
+func simulateCapacityDip(t *testing.T, queueLimit, lossUntil, rtt, ackDelay time.Duration, delayEvery, lossEvery congestion.PacketNumber, capMbps uint64, delayStart time.Duration) {
+	const mss = 1250
+	var (
+		capBps = capMbps * 125_000
+		lowBps = capBps * 56 / 310
+		midBps = capBps * 130 / 310
 	)
 	s := NewSender(mss)
 	now := monotime.Now()
@@ -58,12 +64,12 @@ func simulateCapacityDip(t *testing.T, queueLimit, lossUntil, rtt, ackDelay time
 		now = now.Add(time.Millisecond)
 		elapsed := now.Sub(measureStart.Add(-5 * time.Second))
 
-		// Simulate link capacity dip to 56 Mbps between 0.6s and 0.9s right after 130 Mbps loss.
+		// Scale the original 310 → 130 → 56 Mbps dip to the test capacity.
 		linkCap := uint64(capBps)
 		if elapsed >= 400*time.Millisecond && elapsed < 600*time.Millisecond {
-			linkCap = peak130Bps
+			linkCap = midBps
 		} else if elapsed >= 600*time.Millisecond && elapsed < 900*time.Millisecond {
-			linkCap = dip56Bps
+			linkCap = lowBps
 		}
 
 		// Deliver ACKs/losses that arrived by `now`.
@@ -119,7 +125,7 @@ func simulateCapacityDip(t *testing.T, queueLimit, lossUntil, rtt, ackDelay time
 				peakQueue = max(peakQueue, freeAt.Sub(now))
 			}
 			jitter := time.Duration(0)
-			if pn%delayEvery == 0 {
+			if pn%delayEvery == 0 && elapsed >= delayStart {
 				jitter = ackDelay
 			}
 			pipe = append(pipe, inflightPkt{pn: pn, deliver: freeAt.Add(rtt + jitter), lost: drop})
@@ -134,8 +140,8 @@ func simulateCapacityDip(t *testing.T, queueLimit, lossUntil, rtt, ackDelay time
 	if overflow*100 > sent*5 {
 		t.Errorf("excess queue drops: %d/%d", overflow, sent)
 	}
-	if gotMbps < 270 {
-		t.Fatalf("throughput stayed depressed at %.1f Mbps instead of saturating 310 Mbps", gotMbps)
+	if gotMbps < float64(capMbps)*270/310 {
+		t.Fatalf("throughput stayed depressed at %.1f Mbps instead of saturating %d Mbps", gotMbps, capMbps)
 	}
 }
 

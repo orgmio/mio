@@ -3,6 +3,7 @@ package server
 import (
 	"container/list"
 	"context"
+	"log/slog"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -60,6 +61,9 @@ func (d *demux) cleanup(ctx context.Context) {
 		now := time.Now()
 		nowNano := now.UnixNano()
 		d.replay.Sweep(now)
+		if drops := d.virtual.queueDrops.Swap(0); drops > 0 {
+			slog.Warn("inbound/mio: QUIC receive queue full", "dropped_packets", drops, "queue_capacity", cap(d.virtual.in))
+		}
 		d.mu.Lock()
 		for addr, f := range d.flows {
 			idle := time.Duration(nowNano - f.last.Load())

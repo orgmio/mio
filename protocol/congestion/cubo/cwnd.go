@@ -34,6 +34,8 @@ func (c *coreState) pace(p *params, in *ackIn) uint64 {
 		base, gain = c.maxBW.get(), 320
 		if c.phase == phaseFastStart {
 			gain = min(p.startupGain, startupRefillGain)
+		} else if uint32(in.rsRTTUs) > c.minRTTUs+c.minRTTUs/20 {
+			gain = 282 // 1.10x while delay is elevated
 		}
 	} else if in.caState >= caCWR {
 		gain = min(gain, 256)
