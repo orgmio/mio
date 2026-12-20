@@ -34,6 +34,7 @@ type coreState struct {
 	startupGuard, hasRTT, idleRestart, episodeCut, limited, restore bool
 	probeActive, probeOK, draining, restricted, policer             bool
 	measuring, skim, skimDone, refDrained                           bool
+	roundStart, wait, retry, roundSevere                            bool
 }
 
 // ackIn mirrors struct cubo_ack_in.
@@ -84,7 +85,7 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 	d := c.measure(in)
 	c.advance(p, in, d)
 	out.cwnd = c.updateCwnd(p, in)
-	out.pacingRate = c.pace(p, in)
+	out.pacingRate = c.pace(p, in, out.cwnd)
 	c.caStatePrev = in.caState
 	if in.caState < caCWR {
 		c.episodeCut = false

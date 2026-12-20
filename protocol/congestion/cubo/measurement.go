@@ -40,11 +40,17 @@ func (c *coreState) sampleBW64(in *ackIn, mss, curBW uint32) uint32 {
 // detects sudden bottleneck contraction.
 // Round accounting uses newly ACKed packets, not overlapping rate samples.
 func (c *coreState) measure(in *ackIn) uint32 {
+	c.roundStart = false
 	if in.ackedSacked > 0 && int32(in.priorDelivered-c.nextRTTDelivered) >= 0 {
 		c.finishRound(in)
+		c.roundStart = true
 		c.nextRTTDelivered = in.delivered
 	}
-	limited := in.isAppLimited || in.isRwndLimited || (c.phase == phaseFastStart && !in.isCwndLimited && uint64(in.packetsInFlight)+uint64(in.ackedSacked) < uint64(in.cwnd/4))
+	limited := in.isAppLimited || in.isRwndLimited
+	if !limited && (c.phase == phaseRefRTT || c.restore ||
+		(!in.isCwndLimited && c.phase == phaseFastStart && uint64(in.packetsInFlight)+uint64(in.ackedSacked) < uint64(in.cwnd/4))) {
+		limited = true
+	}
 	c.limited = c.limited || limited
 	if in.rsRTTUs > 0 && c.hasRTT {
 		if c.samples == 255 {
@@ -87,14 +93,13 @@ func (c *coreState) finishRound(in *ackIn) {
 		return
 	}
 	c.roundCnt++
+	c.roundSevere = loss
 	if c.roundLosses > 0 && !high && !c.isShortRTT() {
 		c.lossy = min(c.lossy+1, 3)
-	} else {
-		if high || c.isShortRTT() {
-			c.lossy = 0
-		} else if c.lossy > 0 {
-			c.lossy--
-		}
+	} else if high || c.isShortRTT() {
+		c.lossy = 0
+	} else if c.lossy > 0 {
+		c.lossy--
 	}
 	if !high && c.roundLosses*8 > c.roundDelivered && c.roundDelivered >= 32 && (c.isShortRTT() || c.phase == phaseActiveProbe) {
 		c.policer = true
@@ -121,6 +126,7 @@ func (c *coreState) finishRound(in *ackIn) {
 		if (loss && !c.startupGuard) || c.stallRounds >= 4 || ((guarded || c.queued >= 2) && c.stallRounds > 0) {
 			c.phase = phaseDrain
 			c.phaseStartUs = in.nowUs
+			c.startupGuard = false
 		}
 	}
 	// Leave room for packet rounding in the 0.75x drain phase.
@@ -140,8 +146,10 @@ func (c *coreState) finishRound(in *ackIn) {
 	if c.phase == phaseActiveProbe && (loss || c.shrinkBW > 0 || (c.queued >= 2 && shrank)) {
 		c.cruise(in.nowUs, 4)
 		c.restricted = true
-		if high || c.shrinkBW > 0 {
+		if (high && c.shrinkBW > 0) || (c.queued >= 2 && c.roundLosses == 0) {
 			c.targetRate = min(bw, d)
+		} else {
+			c.targetRate = bw
 		}
 		c.step = 0
 	} else if c.shrinkBW == 0 {

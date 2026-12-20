@@ -10,6 +10,7 @@ func (c *coreState) probeGain(p *params) uint32 {
 func (c *coreState) cruise(now uint64, rounds uint32) {
 	c.phase = phaseActiveProbe
 	c.probeActive, c.probeOK, c.draining, c.skim, c.refDrained = false, false, false, false, false
+	c.wait = true
 	c.phaseStartUs, c.waitRounds = now, rounds
 	c.targetRate = c.maxBW.get()
 }
@@ -28,17 +29,24 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 	elapsed := now - c.phaseStartUs
 	r, bw := uint64(c.minRTTUs), c.maxBW.get()
 	bdp := c.bdpPkts(in.mss)
+	blocked := in.isAppLimited || in.isRwndLimited
 	loss := in.caState >= caCWR || in.rsLosses > 0 || in.ecnInRecovery
+	severe := c.severeCongestion(in)
 	if loss {
-		c.candidates, c.step, c.measuring = 0, 0, false
+		c.step = 0
+		if severe && c.phase != phaseRefRTT {
+			c.candidates, c.measuring = 0, false
+		}
 		if in.caState == caCWR && c.phase == phaseFastStart {
 			c.phase = phaseDrain
 			c.phaseStartUs = now
 			elapsed = 0
+			c.restricted = true
+			c.targetRate = 0
 		}
 	}
 	if c.phase == phaseRefRTT {
-		c.runRefRTT(p, in, loss)
+		c.runRefRTT(p, in, blocked)
 		return
 	}
 	if r == 0 || bw == 0 || c.phase == phaseFastStart {
@@ -47,7 +55,7 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 	if c.phase == phaseDrain || c.draining {
 		if in.packetsInFlight <= bdp || elapsed >= 2*r {
 			c.afterDrain(now)
-			if !loss && in.packetsInFlight <= bdp {
+			if !severe && in.packetsInFlight <= bdp {
 				c.armMeasurement(in.delivered)
 			} else if in.packetsInFlight > bdp {
 				c.restricted = true
@@ -58,16 +66,64 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		}
 		return
 	}
-	if c.restricted {
-		return
+	if !(c.probeActive || c.skim) && !blocked && !c.idleRestart {
+		if age >= p.probeRTTIntervalMs && !c.skimDone && !c.restricted {
+			c.wait = false
+			c.skim, c.skimDone, c.phaseStartUs = true, true, now
+			return
+		}
+		if age >= 2*p.probeRTTIntervalMs && in.caState != caCWR && in.caState != caLoss {
+			c.phase = phaseRefRTT
+			c.probeActive, c.probeOK, c.draining, c.wait, c.skim, c.refDrained, c.measuring = false, false, false, false, false, false, false
+			c.phaseStartUs, c.savedCwnd = now, max(in.cwnd, bdp)
+			return
+		}
 	}
-	if loss || in.isAppLimited || in.isRwndLimited || c.idleRestart {
-		c.step = 0
-		c.cruise(now, 1)
-		if c.idleRestart {
-			c.idleRestart = false
+	if c.restricted {
+		if !severe && !c.measuring && c.lowFlightTarget(in, bdp) {
 			c.armMeasurement(in.delivered)
 		}
+		return
+	}
+	if c.skim {
+		if severe || blocked {
+			c.cruise(now, 1)
+		} else if elapsed >= r {
+			c.cruise(now, 1)
+			if c.lowFlightTarget(in, bdp) {
+				c.armMeasurement(in.delivered)
+			}
+		}
+		return
+	}
+	if loss || blocked || c.idleRestart {
+		c.step = 0
+		if c.idleRestart {
+			c.cruise(now, 1)
+			c.idleRestart = false
+			c.armMeasurement(in.delivered)
+			return
+		}
+		if blocked || c.probeActive || c.queued == 0 || severe || in.caState != caRecovery {
+			c.cruise(now, 1)
+			if !severe && !c.measuring && c.roundStart && c.lowFlightTarget(in, bdp) {
+				c.armMeasurement(in.delivered)
+			}
+			return
+		}
+		if !c.measuring && c.roundStart && c.lowFlightTarget(in, bdp) {
+			c.armMeasurement(in.delivered)
+		}
+	}
+	if c.wait && !c.probeActive && in.caState == caRecovery && c.queued > 0 && !severe &&
+		elapsed >= uint64(c.waitRounds)*r && d > 0 &&
+		(in.cwnd < bdp || (in.packetsInFlight <= bdp && 100*uint64(d) < 92*uint64(bw))) {
+		// Allow cautious 1.15x capacity recovery probe when under-utilizing under sparse loss.
+		c.wait = false
+		c.probeActive, c.phaseStartUs, c.safeRate, c.probeDelivered = true, now, bw, in.delivered
+		return
+	}
+	if (in.caState >= caCWR || in.ecnInRecovery) && !c.probeActive {
 		return
 	}
 	if c.probeActive {
@@ -104,21 +160,8 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		c.draining, c.phaseStartUs = true, now
 		return
 	}
-	if c.skim {
-		if elapsed >= r {
-			c.cruise(now, 1)
-			if in.packetsInFlight <= bdp {
-				c.armMeasurement(in.delivered)
-			}
-		}
-		return
-	}
-	switch {
-	case age >= p.probeRTTIntervalMs && !c.skimDone:
-		c.skim, c.skimDone, c.phaseStartUs = true, true, now
-	case age >= 2*p.probeRTTIntervalMs:
-		c.phase, c.measuring, c.phaseStartUs, c.savedCwnd = phaseRefRTT, false, now, in.cwnd
-	case elapsed >= uint64(c.waitRounds)*r && d > 0:
+	if elapsed >= uint64(c.waitRounds)*r && d > 0 {
+		c.wait = false
 		c.probeActive, c.phaseStartUs, c.safeRate, c.probeDelivered = true, now, bw, in.delivered
 	}
 }

@@ -241,10 +241,6 @@ func (s *Sender) OnCongestionEventEx(
 	mss := uint32(max(s.maxDatagramSize, 1))
 	cwndBytes := s.GetCongestionWindow()
 
-	if s.core.phase == phaseRefRTT {
-		s.sampler.markAppLimited()
-	}
-
 	inFlight := priorInFlight
 	for _, p := range ackedPackets {
 		inFlight -= p.BytesAcked
@@ -310,7 +306,8 @@ func (s *Sender) updateRecovery(acked []congestion.AckedPacketInfo, largestLost 
 		if s.InRecovery() {
 			s.core.onStateChange(caOpen, s.cwnd)
 		}
-		queued := ecn || s.core.isAckQueued(&ackIn{srttUs: srtt, rsRTTUs: rtt})
+		queued := ecn || (s.core.isAckQueued(&ackIn{srttUs: srtt, rsRTTUs: rtt}) &&
+			(s.core.roundCnt == 0 || s.core.roundSevere || (s.core.hasRTT && srtt > s.core.minRTTUs+max(5000, s.core.minRTTUs/2))))
 		s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srtt, queued)
 		s.ecnInRecovery = false
 		s.caState = caRecovery

@@ -3,7 +3,7 @@ package cubo
 func scale(v, gain uint32) uint32 {
 	return uint32(min(uint64(u32Max), uint64(v)*uint64(gain)>>gainShift))
 }
-func (c *coreState) pace(p *params, in *ackIn) uint64 {
+func (c *coreState) pace(p *params, in *ackIn, cwnd uint32) uint64 {
 	base, gain := c.maxBW.get(), gainUnit
 	if base == 0 {
 		return in.currentPacingRate
@@ -38,13 +38,21 @@ func (c *coreState) pace(p *params, in *ackIn) uint64 {
 			gain = 282 // 1.10x while delay is elevated
 		}
 	} else if in.caState >= caCWR {
-		gain = min(gain, 256)
+		if c.probeActive {
+			gain = min(gain, 294)
+		} else {
+			gain = min(gain, 256)
+		}
 	}
 	// 受限期间保留退避上限，避免每次 ACK 都把排空增益乘回上限。
 	if !c.restricted {
 		c.targetRate = scale(base, gain)
 	}
 	rate := bwToRateBps(base, gain, in.maxPacingRate)
+	if c.probeActive && c.bdpPkts(in.mss) < minCwndPackets+4 && c.minRTTUs > 0 {
+		minPace := cwndToRateBps(max(cwnd, minCwndPackets+2), in.mss, c.minRTTUs, gain, in.maxPacingRate)
+		rate = max(rate, minPace)
+	}
 	if c.phase == phaseFastStart && !c.startupGuard && in.caState < caCWR {
 		rate = max(rate, in.currentPacingRate)
 	}
@@ -60,7 +68,8 @@ func (c *coreState) updateCwnd(p *params, in *ackIn) uint32 {
 	if c.phase == phaseFastStart {
 		target = scale(bdp, min(p.startupGain, startCwndMax))
 	}
-	if c.restore {
+	restored := c.restore
+	if restored {
 		cwnd = min(max(c.savedCwnd, bdp), target)
 		c.restore = false
 	}
@@ -69,15 +78,21 @@ func (c *coreState) updateCwnd(p *params, in *ackIn) uint32 {
 		cwnd = minCwndPackets
 	case in.caState >= caCWR:
 		flight := in.packetsInFlight + min(in.ackedSacked, u32Max-in.packetsInFlight)
-		cwnd = min(cwnd, in.ssthresh)
+		if !restored {
+			cwnd = min(cwnd, in.ssthresh)
+			if in.ackedSacked > 0 && in.caState != caCWR {
+				cwnd = max(flight, cwnd)
+			}
+		}
+		if c.probeActive && in.caState == caRecovery && !c.severeCongestion(in) {
+			cwnd = max(cwnd, min(target, scale(bdp, 333)))
+		}
 		if in.caState == caCWR {
 			if !c.episodeCut {
 				c.savedCwnd = cwnd
 				c.episodeCut = true
 			}
 			cwnd = min(cwnd, uint32(uint64(c.savedCwnd)*9/10))
-		} else if in.ackedSacked > 0 {
-			cwnd = max(flight, cwnd)
 		}
 		if c.canProbeLoss(in) {
 			cwnd = max(cwnd, min(target, scale(bdp, 384)))
@@ -98,7 +113,7 @@ func (c *coreState) updateCwnd(p *params, in *ackIn) uint32 {
 				cwnd = max(cwnd, min(grown, target))
 			}
 		} else if bw > 0 {
-			cwnd = min(grown, target)
+			cwnd = min(grown, max(target, minCwndPackets+4))
 		}
 	}
 	if c.probeActive && c.minRTTUs > 50000 {
