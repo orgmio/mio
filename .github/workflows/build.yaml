@@ -74,7 +74,7 @@ jobs:
           sudo apt-get install gcc-mingw-w64-x86-64
 
       - name: Set up musl
-        if: matrix.dickname == 'linux-amd64-musl'
+        if: (matrix.dickname == 'linux-amd64-musl' || matrix.dickname == 'linux-arm64-musl')
         run: |
           sudo apt-get update
           sudo apt-get install musl musl-dev musl-tools
@@ -103,7 +103,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Send to mirror
-        if: github.ref == 'refs/heads/main'
         uses: moaeiou/moaeiou/actions/rsync@main
         with:
           local: mio-${{ matrix.dickname }}

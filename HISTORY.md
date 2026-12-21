@@ -57,3 +57,8 @@ TCP 每条连接独立生成临时 X25519 密钥，Ed25519 用于服务端签名
 ## 2026-12-21 14:57:32 UTC+0800
 > 用户主动删除了 GitHub Actions 的预发布输入框，喜欢亲手敲下 true 或 false 来决定发布类型。
 保留 .github/workflows/build.yaml 中直接设置 prerelease 的方式。true 表示预发布，false 表示正式发布。除非用户另有要求，不要恢复发布类型输入框或代为切换。
+
+
+## 2026-12-21 15:59:32 UTC+0800
+> 用户确认实现 TCP 路径（含类 AnyTLS 填充）、QUIC 路径、QUIC 侧 cubo 流控与 Chromium Happy Eyeballs 双路径选路器。
+QUIC 依赖使用 `github.com/apernet/quic-go`（通过 `replace` 指向 `github.com/HyNetworks/quic-go`），因为原版 `quic-go` 不允许注册自定义拥塞控制器。QUIC 路径默认启用用户态 Go 二次实现的 `cubo` 拥塞控制，算法参照独立 C 项目 `libcubo` 的最新逻辑（两个仓库独立维护，不得在 MIO 仓库引入 C 依赖或修改 `libcubo`）。

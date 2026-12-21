@@ -1,0 +1,383 @@
+package protocol
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math/big"
+	"sync"
+	"time"
+
+	"github.com/apernet/quic-go/quicvarint"
+)
+
+const (
+	// QUICTCPFrameType 对齐 Hysteria 2 TCP 代理流帧类型。
+	QUICTCPFrameType uint64 = 0x401
+
+	// AuthPath / AuthStatus 对齐 Hysteria 2 HTTP/3 模式协商约定。
+	AuthPath   = "/auth"
+	AuthStatus = 233
+
+	HeaderCCRX    = "MIO-CC-RX"
+	HeaderUDP     = "MIO-UDP"
+	HeaderPadding = "MIO-Padding"
+
+	maxQUICAddrLen    = 2048
+	maxQUICMsgLen     = 2048
+	maxQUICPadLen     = 255
+	maxQUICFragments  = 255
+	defragTTL         = 5 * time.Second
+	defragMaxEntries  = 1024
+	defaultDatagramMT = 1200
+)
+
+const authPadChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+
+// RandomAuthPadding 生成用于 HTTP/3 协商头的随机 ASCII 填充字符串。
+func RandomAuthPadding() string {
+	nBig, err := rand.Int(rand.Reader, big.NewInt(193))
+	n := 64
+	if err == nil {
+		n += int(nBig.Int64())
+	}
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	for i := range b {
+		b[i] = authPadChars[int(b[i])%len(authPadChars)]
+	}
+	return string(b)
+}
+
+func randomPadLen() int {
+	nBig, err := rand.Int(rand.Reader, big.NewInt(maxQUICPadLen+1))
+	if err != nil {
+		return 16
+	}
+	return int(nBig.Int64())
+}
+
+// WriteTCPRequest 按 §4.3 写入 Hysteria 2 风格的 QUIC 原生流 TCP 请求。
+func WriteTCPRequest(w io.Writer, addr string) error {
+	if len(addr) == 0 || len(addr) > maxQUICAddrLen {
+		return ErrInvalidRequest
+	}
+	padLen := randomPadLen()
+	buf := make([]byte, 0, 16+len(addr)+padLen)
+	buf = quicvarint.Append(buf, QUICTCPFrameType)
+	buf = quicvarint.Append(buf, uint64(len(addr)))
+	buf = append(buf, addr...)
+	buf = quicvarint.Append(buf, uint64(padLen))
+	if padLen > 0 {
+		start := len(buf)
+		buf = buf[:start+padLen]
+		_, _ = rand.Read(buf[start:])
+	}
+	_, err := w.Write(buf)
+	return err
+}
+
+// ReadTCPRequest 读取 QUIC 原生流 TCP 请求，校验首帧类型为 0x401 并返回目标地址。
+func ReadTCPRequest(r io.Reader) (string, error) {
+	br := quicvarint.NewReader(r)
+	ft, err := quicvarint.Read(br)
+	if err != nil {
+		return "", err
+	}
+	if ft != QUICTCPFrameType {
+		return "", ErrInvalidRequest
+	}
+	addrLen, err := quicvarint.Read(br)
+	if err != nil {
+		return "", err
+	}
+	if addrLen == 0 || addrLen > maxQUICAddrLen {
+		return "", ErrInvalidRequest
+	}
+	addrBuf := make([]byte, addrLen)
+	if _, err := io.ReadFull(r, addrBuf); err != nil {
+		return "", err
+	}
+	padLen, err := quicvarint.Read(br)
+	if err != nil {
+		return "", err
+	}
+	if padLen > maxQUICPadLen {
+		return "", ErrInvalidRequest
+	}
+	if padLen > 0 {
+		var discard [maxQUICPadLen]byte
+		if _, err := io.ReadFull(r, discard[:padLen]); err != nil {
+			return "", err
+		}
+	}
+	return string(addrBuf), nil
+}
+
+// WriteTCPResponse 按 §4.3 写入 QUIC 原生流 TCP 响应。
+func WriteTCPResponse(w io.Writer, ok bool, msg string) error {
+	if len(msg) > maxQUICMsgLen {
+		msg = msg[:maxQUICMsgLen]
+	}
+	status := byte(0x00)
+	if !ok {
+		status = 0x01
+	} else {
+		msg = ""
+	}
+	padLen := randomPadLen()
+	buf := make([]byte, 0, 16+len(msg)+padLen)
+	buf = append(buf, status)
+	buf = quicvarint.Append(buf, uint64(len(msg)))
+	buf = append(buf, msg...)
+	buf = quicvarint.Append(buf, uint64(padLen))
+	if padLen > 0 {
+		start := len(buf)
+		buf = buf[:start+padLen]
+		_, _ = rand.Read(buf[start:])
+	}
+	_, err := w.Write(buf)
+	return err
+}
+
+// ReadTCPResponse 读取 QUIC 原生流 TCP 响应。
+func ReadTCPResponse(r io.Reader) (ok bool, msg string, err error) {
+	var st [1]byte
+	if _, err = io.ReadFull(r, st[:]); err != nil {
+		return false, "", err
+	}
+	br := quicvarint.NewReader(r)
+	msgLen, err := quicvarint.Read(br)
+	if err != nil {
+		return false, "", err
+	}
+	if msgLen > maxQUICMsgLen {
+		return false, "", ErrInvalidRequest
+	}
+	var msgBuf []byte
+	if msgLen > 0 {
+		msgBuf = make([]byte, msgLen)
+		if _, err = io.ReadFull(r, msgBuf); err != nil {
+			return false, "", err
+		}
+	}
+	padLen, err := quicvarint.Read(br)
+	if err != nil {
+		return false, "", err
+	}
+	if padLen > maxQUICPadLen {
+		return false, "", ErrInvalidRequest
+	}
+	if padLen > 0 {
+		var discard [maxQUICPadLen]byte
+		if _, err = io.ReadFull(r, discard[:padLen]); err != nil {
+			return false, "", err
+		}
+	}
+	return st[0] == 0x00, string(msgBuf), nil
+}
+
+// QUICDatagram 表示一条解码后的 Hysteria 2 QUIC Datagram（可能是单个分片或完整包）。
+type QUICDatagram struct {
+	SessionID uint32
+	PacketID  uint16
+	FragID    uint8
+	FragCount uint8
+	Addr      string
+	Payload   []byte
+}
+
+// EncodeDatagram 将单个 QUIC Datagram 编码写入 dst，返回总字节数。
+func EncodeDatagram(dst []byte, d QUICDatagram) (int, error) {
+	if len(d.Addr) == 0 || len(d.Addr) > maxQUICAddrLen || d.FragCount == 0 || d.FragID >= d.FragCount {
+		return 0, ErrInvalidRequest
+	}
+	addrVarLen := quicvarint.Len(uint64(len(d.Addr)))
+	need := 8 + addrVarLen + len(d.Addr) + len(d.Payload)
+	if len(dst) < need {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint32(dst[0:4], d.SessionID)
+	binary.BigEndian.PutUint16(dst[4:6], d.PacketID)
+	dst[6] = d.FragID
+	dst[7] = d.FragCount
+	h := quicvarint.Append(dst[8:8], uint64(len(d.Addr)))
+	off := 8 + len(h)
+	copy(dst[off:], d.Addr)
+	off += len(d.Addr)
+	copy(dst[off:], d.Payload)
+	return off + len(d.Payload), nil
+}
+
+// DecodeDatagram 从原始 QUIC Datagram 字节切片原地解析头部和负载（零拷贝 Payload）。
+func DecodeDatagram(raw []byte) (QUICDatagram, error) {
+	if len(raw) < 9 {
+		return QUICDatagram{}, ErrInvalidRequest
+	}
+	d := QUICDatagram{
+		SessionID: binary.BigEndian.Uint32(raw[0:4]),
+		PacketID:  binary.BigEndian.Uint16(raw[4:6]),
+		FragID:    raw[6],
+		FragCount: raw[7],
+	}
+	if d.FragCount == 0 || d.FragID >= d.FragCount {
+		return QUICDatagram{}, ErrInvalidRequest
+	}
+	addrLen, n, err := quicvarint.Parse(raw[8:])
+	if err != nil || addrLen == 0 || addrLen > maxQUICAddrLen {
+		return QUICDatagram{}, ErrInvalidRequest
+	}
+	off := 8 + n
+	if off+int(addrLen) > len(raw) {
+		return QUICDatagram{}, ErrInvalidRequest
+	}
+	d.Addr = string(raw[off : off+int(addrLen)])
+	d.Payload = raw[off+int(addrLen):]
+	return d, nil
+}
+
+// SendFragmentedDatagram 按 maxSize 切分并发送 QUIC Datagram（未超 MTU 时单片直发）。
+func SendFragmentedDatagram(send func([]byte) error, sessionID uint32, packetID uint16, addr string, payload []byte, maxSize int) error {
+	if len(addr) == 0 || len(addr) > maxQUICAddrLen {
+		return ErrInvalidRequest
+	}
+	if maxSize <= 0 {
+		maxSize = defaultDatagramMT
+	}
+	headLen := 8 + quicvarint.Len(uint64(len(addr))) + len(addr)
+	if headLen >= maxSize {
+		return errors.New("QUIC datagram header exceeds MTU")
+	}
+	maxChunk := maxSize - headLen
+	if len(payload) <= maxChunk {
+		buf := make([]byte, headLen+len(payload))
+		n, err := EncodeDatagram(buf, QUICDatagram{
+			SessionID: sessionID,
+			PacketID:  packetID,
+			FragID:    0,
+			FragCount: 1,
+			Addr:      addr,
+			Payload:   payload,
+		})
+		if err != nil {
+			return err
+		}
+		return send(buf[:n])
+	}
+
+	fragCount := (len(payload) + maxChunk - 1) / maxChunk
+	if fragCount > maxQUICFragments {
+		return errors.New("UDP payload exceeds max QUIC datagram fragments")
+	}
+	buf := make([]byte, maxSize)
+	for i := range fragCount {
+		start := i * maxChunk
+		end := min(start+maxChunk, len(payload))
+		n, err := EncodeDatagram(buf, QUICDatagram{
+			SessionID: sessionID,
+			PacketID:  packetID,
+			FragID:    uint8(i),
+			FragCount: uint8(fragCount),
+			Addr:      addr,
+			Payload:   payload[start:end],
+		})
+		if err != nil {
+			return err
+		}
+		// quic-go SendDatagram 可能异步排队，传独立切片避免覆盖。
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+		if err := send(pkt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type defragKey struct {
+	sessionID uint32
+	packetID  uint16
+}
+
+type defragEntry struct {
+	addr     string
+	frags    [][]byte
+	received int
+	totalLen int
+	created  time.Time
+}
+
+// Defragger 按 (SessionID, PacketID) 重组超 MTU 分片的 QUIC Datagram，并清理超时未齐分片。
+type Defragger struct {
+	mu      sync.Mutex
+	entries map[defragKey]*defragEntry
+}
+
+func NewDefragger() *Defragger {
+	return &Defragger{entries: make(map[defragKey]*defragEntry)}
+}
+
+// Feed 输入一条解码后的分片；完整重组后返回 (addr, payload, true)，否则返回 false。
+func (df *Defragger) Feed(d QUICDatagram) (string, []byte, bool) {
+	if d.FragCount == 1 {
+		return d.Addr, d.Payload, true
+	}
+	if d.FragCount == 0 || d.FragID >= d.FragCount {
+		return "", nil, false
+	}
+
+	now := time.Now()
+	key := defragKey{sessionID: d.SessionID, packetID: d.PacketID}
+
+	df.mu.Lock()
+	defer df.mu.Unlock()
+
+	if len(df.entries) >= defragMaxEntries {
+		for k, e := range df.entries {
+			if now.Sub(e.created) > defragTTL {
+				delete(df.entries, k)
+			}
+		}
+		if len(df.entries) >= defragMaxEntries {
+			// 仍超限时丢弃最老条目，防止异常流量撑爆内存。
+			var oldestKey defragKey
+			var oldestTime time.Time
+			first := true
+			for k, e := range df.entries {
+				if first || e.created.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = e.created
+					first = false
+				}
+			}
+			delete(df.entries, oldestKey)
+		}
+	}
+
+	e, ok := df.entries[key]
+	if !ok || len(e.frags) != int(d.FragCount) || now.Sub(e.created) > defragTTL {
+		e = &defragEntry{
+			addr:    d.Addr,
+			frags:   make([][]byte, d.FragCount),
+			created: now,
+		}
+		df.entries[key] = e
+	}
+	if e.frags[d.FragID] == nil {
+		cp := make([]byte, len(d.Payload))
+		copy(cp, d.Payload)
+		e.frags[d.FragID] = cp
+		e.received++
+		e.totalLen += len(cp)
+	}
+	if e.received < len(e.frags) {
+		return "", nil, false
+	}
+	delete(df.entries, key)
+	out := make([]byte, 0, e.totalLen)
+	for _, f := range e.frags {
+		out = append(out, f...)
+	}
+	return e.addr, out, true
+}

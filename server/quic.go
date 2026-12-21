@@ -1,0 +1,325 @@
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
+
+	"github.com/orgmio/mio/protocol"
+	"github.com/orgmio/mio/protocol/cubo"
+)
+
+const (
+	quicUDPIdle     = 60 * time.Second
+	quicMaxDatagram = 1200
+)
+
+var quicCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32<<10)
+		return &b
+	},
+}
+
+// ListenQUIC 在 addr 监听 UDP/QUIC，验证通过后走 Hysteria 2 代理，未验证请求反代回落至 destAddr。
+func ListenQUIC(ctx context.Context, addr, dest, destAddr, privateKey string, dialer protocol.ProxyDialer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, _, err := net.SplitHostPort(destAddr); err != nil {
+		return err
+	}
+	tlsConf, err := protocol.QUICServerTLS(privateKey, dest)
+	if err != nil {
+		return err
+	}
+	ln, err := quic.ListenAddr(addr, tlsConf, protocol.DefaultQUICConfig())
+	if err != nil {
+		return err
+	}
+	return ServeQUIC(ctx, ln, dest, destAddr, dialer)
+}
+
+// ServeQUIC 在已有 *quic.Listener 上提供 MIO v4 QUIC 服务（便于测试绑定随机端口）。
+func ServeQUIC(ctx context.Context, ln *quic.Listener, dest, destAddr string, dialer protocol.ProxyDialer) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	closed := make(chan error, 1)
+	context.AfterFunc(ctx, func() { closed <- ln.Close() })
+
+	if dialer == nil {
+		dialer = defaultQUICDialer{}
+	}
+	fallback := newFallbackProxy(dest, destAddr)
+
+	var wg sync.WaitGroup
+	for {
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			cancel()
+			wg.Wait()
+			if ctx.Err() != nil {
+				return errors.Join(ctx.Err(), <-closed)
+			}
+			return err
+		}
+		wg.Go(func() {
+			serveQUICConn(ctx, conn, dest, fallback, dialer)
+		})
+	}
+}
+
+type defaultQUICDialer struct{}
+
+func (defaultQUICDialer) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
+}
+
+func (defaultQUICDialer) ListenUDP(context.Context) (*net.UDPConn, error) {
+	return net.ListenUDP("udp", nil)
+}
+
+func newFallbackProxy(dest, destAddr string) http.Handler {
+	target := &url.URL{Scheme: "https", Host: destAddr}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			if dest != "" {
+				pr.Out.Host = dest
+			}
+		},
+		Transport: &http.Transport{
+			DialContext:     (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+			TLSClientConfig: &tls.Config{ServerName: dest},
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}
+	return proxy
+}
+
+func serveQUICConn(ctx context.Context, conn *quic.Conn, dest string, fallback http.Handler, dialer protocol.ProxyDialer) {
+	defer conn.CloseWithError(0, "")
+
+	sender := cubo.NewSender(conn.InitialPacketSize())
+	conn.SetCongestionControl(sender)
+
+	var authed atomic.Bool
+	var udpOnce sync.Once
+	var udpWG sync.WaitGroup
+
+	h3 := &http3.Server{
+		// 关闭 HTTP/3 RFC 9297 Datagram，保留 RFC 9221 原生 QUIC Datagram 给 Hysteria 2 UDP。
+		EnableDatagrams: false,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isQUICAuthRequest(r, dest) {
+				if rxStr := r.Header.Get(protocol.HeaderCCRX); rxStr != "" {
+					if rx, err := strconv.ParseUint(rxStr, 10, 64); err == nil && rx > 0 {
+						sender.SetMaxPacingRate(rx)
+					}
+				}
+				authed.Store(true)
+				udpOnce.Do(func() {
+					udpWG.Go(func() {
+						serveQUICDatagrams(ctx, conn, dialer)
+					})
+				})
+				w.Header().Set(protocol.HeaderUDP, "true")
+				w.Header().Set(protocol.HeaderCCRX, "0")
+				w.Header().Set(protocol.HeaderPadding, protocol.RandomAuthPadding())
+				w.WriteHeader(protocol.AuthStatus)
+				return
+			}
+			fallback.ServeHTTP(w, r)
+		}),
+		StreamDispatcher: func(ft http3.FrameType, str *quic.Stream, err error) (bool, error) {
+			if err != nil {
+				return false, err
+			}
+			if uint64(ft) != protocol.QUICTCPFrameType {
+				return false, nil
+			}
+			if !authed.Load() {
+				return false, protocol.ErrInvalidRequest
+			}
+			handleQUICTCPStream(ctx, str, dialer)
+			return true, nil
+		},
+	}
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.CloseWithError(0, "")
+	})
+	defer stop()
+
+	if err := h3.ServeQUICConn(conn); err != nil && ctx.Err() == nil && conn.Context().Err() == nil {
+		log.Printf("QUIC %s: %s", conn.RemoteAddr(), failure(err))
+	}
+	udpWG.Wait()
+}
+
+func isQUICAuthRequest(r *http.Request, dest string) bool {
+	if r.Method != http.MethodPost || r.URL.Path != protocol.AuthPath {
+		return false
+	}
+	if dest == "" {
+		return true
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.EqualFold(host, dest)
+}
+
+func handleQUICTCPStream(ctx context.Context, str *quic.Stream, dialer protocol.ProxyDialer) {
+	defer str.Close()
+	defer str.CancelRead(0)
+
+	addr, err := protocol.ReadTCPRequest(str)
+	if err != nil {
+		return
+	}
+	target, err := dialer.DialTCP(ctx, addr)
+	if err != nil {
+		_ = protocol.WriteTCPResponse(str, false, "dial failed")
+		return
+	}
+	defer target.Close()
+
+	if err := protocol.WriteTCPResponse(str, true, ""); err != nil {
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bufPtr := quicCopyPool.Get().(*[]byte)
+		defer quicCopyPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(target, str, *bufPtr)
+		if cw, ok := target.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+
+	bufPtr := quicCopyPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(str, target, *bufPtr)
+	quicCopyPool.Put(bufPtr)
+	_ = str.Close()
+	<-done
+}
+
+type quicUDPSession struct {
+	id         uint32
+	socket     *net.UDPConn
+	lastActive atomic.Int64
+	once       sync.Once
+}
+
+func (u *quicUDPSession) close() {
+	u.once.Do(func() { _ = u.socket.Close() })
+}
+
+func serveQUICDatagrams(ctx context.Context, conn *quic.Conn, dialer protocol.ProxyDialer) {
+	connCtx := conn.Context()
+	defragger := protocol.NewDefragger()
+	var packetID atomic.Uint32
+
+	var mu sync.Mutex
+	sessions := make(map[uint32]*quicUDPSession)
+	var wg sync.WaitGroup
+
+	defer func() {
+		mu.Lock()
+		for id, s := range sessions {
+			delete(sessions, id)
+			s.close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	}()
+
+	for {
+		raw, err := conn.ReceiveDatagram(connCtx)
+		if err != nil {
+			return
+		}
+		d, err := protocol.DecodeDatagram(raw)
+		if err != nil {
+			continue
+		}
+		addr, payload, complete := defragger.Feed(d)
+		if !complete {
+			continue
+		}
+
+		mu.Lock()
+		sess := sessions[d.SessionID]
+		if sess == nil {
+			sock, err := dialer.ListenUDP(ctx)
+			if err != nil {
+				mu.Unlock()
+				continue
+			}
+			sess = &quicUDPSession{id: d.SessionID, socket: sock}
+			sess.lastActive.Store(time.Now().UnixNano())
+			sessions[d.SessionID] = sess
+			wg.Go(func() {
+				defer func() {
+					mu.Lock()
+					if sessions[sess.id] == sess {
+						delete(sessions, sess.id)
+					}
+					mu.Unlock()
+					sess.close()
+				}()
+				buf := make([]byte, 65535)
+				for {
+					_ = sess.socket.SetReadDeadline(time.Now().Add(quicUDPIdle))
+					n, src, err := sess.socket.ReadFromUDPAddrPort(buf)
+					if err != nil {
+						if ne, ok := err.(net.Error); ok && ne.Timeout() {
+							if time.Since(time.Unix(0, sess.lastActive.Load())) >= quicUDPIdle {
+								return
+							}
+							continue
+						}
+						return
+					}
+					sess.lastActive.Store(time.Now().UnixNano())
+					pid := uint16(packetID.Add(1))
+					_ = protocol.SendFragmentedDatagram(conn.SendDatagram, sess.id, pid, src.String(), buf[:n], quicMaxDatagram)
+				}
+			})
+		}
+		mu.Unlock()
+
+		sess.lastActive.Store(time.Now().UnixNano())
+		var ap netip.AddrPort
+		if parsed, err := netip.ParseAddrPort(addr); err == nil {
+			ap = parsed
+		} else if resolved, err := net.ResolveUDPAddr("udp", addr); err == nil {
+			ap = resolved.AddrPort()
+		} else {
+			continue
+		}
+		_, _ = sess.socket.WriteToUDPAddrPort(payload, ap)
+	}
+}
