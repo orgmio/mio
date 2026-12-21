@@ -91,7 +91,6 @@ jobs:
           ${{ matrix.tag }} go build -o ./mio-${{ matrix.dickname }} .
 
       - name: Release
-        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@master
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
