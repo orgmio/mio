@@ -62,3 +62,7 @@ TCP 每条连接独立生成临时 X25519 密钥，Ed25519 用于服务端签名
 ## 2026-12-21 15:59:32 UTC+0800
 > 用户确认实现 TCP 路径（含类 AnyTLS 填充）、QUIC 路径、QUIC 侧 cubo 流控与 Chromium Happy Eyeballs 双路径选路器。
 QUIC 依赖使用 `github.com/apernet/quic-go`（通过 `replace` 指向 `github.com/HyNetworks/quic-go`），因为原版 `quic-go` 不允许注册自定义拥塞控制器。QUIC 路径默认启用用户态 Go 二次实现的 `cubo` 拥塞控制，算法参照独立 C 项目 `libcubo` 的最新逻辑（两个仓库独立维护，不得在 MIO 仓库引入 C 依赖或修改 `libcubo`）。
+
+## 2026-12-21 20:58:00 UTC+0800
+> 用户确认 QUIC 的 Cubo 对齐 libcubo v1.0.0，同时保留 MIO 对随机丢包的判定。
+上游标签对应 2fd534c。直接移植在 400 Mbps、180 ms RTT、5% 随机丢包模拟中提前退出快速启动，五轮吞吐均从 399.8 降至 202.1 Mbps，已回滚该方案。MIO 适配版保留 QUIC 无 RTT 样本时的 60 ms 起始估计和原有限速判定阈值，仅在判定进入拥塞恢复时限制恢复探测增益。同步上游时须重测长 RTT 随机丢包与带宽骤降恢复。
