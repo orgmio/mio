@@ -98,7 +98,6 @@ jobs:
           body: |
             # 📝 更新日志
             - 修复和改进。
-            - 现在速度更快。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
