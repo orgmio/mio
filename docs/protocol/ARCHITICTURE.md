@@ -22,9 +22,9 @@ flowchart TD
 
     subgraph QUICStack["QUIC 通道栈 (Go 原生 QUIC 指纹，无二次加密)"]
         QUICPath --> QTLS["QUIC TLS 1.3 (服务端 Ed25519 自签证书 + 预共享公钥校验)"]
-        QTLS --> H3Auth{"HTTP/3 认证分流"}
-        H3Auth -->|"认证失败 / 普通请求"| Fallback["反向代理转发至伪装站点"]
-        H3Auth -->|"认证通过 (233)"| Native["Hysteria 2 传输层"]
+        QTLS --> H3Mode{"HTTP/3 模式协商分流"}
+        H3Mode -->|"协商失败 / 普通请求"| Fallback["反向代理转发至伪装站点"]
+        H3Mode -->|"协商成功 (233)"| Native["Hysteria 2 传输层"]
         Native --> QTCP["TCP 代理：QUIC 原生双向流 (0x401)"]
         Native --> QUDP["UDP 代理：QUIC Datagram + 分片"]
     end
@@ -36,36 +36,56 @@ flowchart TD
 
 ### 2.1 基础算法
 
-- **长期身份密钥**：Ed25519（RFC 8032），32 字节 Seed 私钥、32 字节公钥。
-  - 用于 TCP 侧后握手双向签名认证，以及 QUIC 侧内存动态签发自签 X.509 证书（注：X25519 仅用于密钥交换，不能用于 X.509 证书签名）。
-- **临时密钥交换（TCP 后握手）**：X25519（RFC 7748），每次 TCP 连接独立生成临时密钥对保证前向保密（PFS）。
-- **密钥派生**：HKDF-SHA256（RFC 5869）。
-- **TCP 隧道 AEAD 套件（`Cid`）**：
-  - `0x01`：`AES-128-GCM`（16 字节密钥，支持 AES-NI / ARMv8 Crypto 时首选）
-  - `0x02`：`ChaCha20-Poly1305`（32 字节密钥，无硬件加速时首选）
+- **服务端身份**：[Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.5)。`private_key` 解码为随机生成的 32 字节种子，按标准生成签名密钥对。`public_key` 解码为客户端预先固定的 32 字节原始公钥 `server_pub`。两项配置均使用无填充 base64url。种子仅由服务端保管，用于恢复签名密钥，禁止用作会话密钥或静态交换密钥。
+- **身份用途**：服务端用 Ed25519 签署 TCP 握手和 QUIC 自签证书。客户端无长期密钥。公钥可公开，协议不限制客户端身份。
+- **TCP 临时交换**：双方为每条连接（包括池内每条连接和每次重试）各自用安全随机源生成独立的 [X25519](https://www.rfc-editor.org/rfc/rfc7748#section-6.1) 密钥对。交换公钥为原始 32 字节编码。计算失败或共享秘密全零时终止握手。
+
+- **TCP 切换与会话记录**：统一使用 AES-256-GCM，`Cid = 0x03`，密钥 32 字节、Nonce 12 字节、标签 16 字节。禁止降级到其他套件。此约束不改变伪装站 TLS 或 QUIC 的原生协商。
 - **Nonce 构造（12 字节）**：`iv (12B) XOR seq (uint64 big-endian left-padded to 12B)`，收发方向独立从 `0` 单调递增，单密钥上限 `2^32 - 1` 帧（超限前平滑轮换连接）。
 
-### 2.2 TCP 后握手引导密钥与会话密钥派生
+### 2.2 TCP 切换记录的公开引导材料
 
-服务端在透明透传阶段旁路提取伪装握手的 `client_random (32B)` 与 `server_random (32B)`：
+以下公式使用 [HKDF-SHA256](https://www.rfc-editor.org/rfc/rfc5869#section-2)。`Extract(salt, ikm)` 和 `Expand(prk, info, len)` 按 RFC 参数顺序书写，长度单位为字节。`||` 表示原始字节串拼接，标签使用 ASCII，不含引号、终止符或隐含分隔符。所有公钥、随机数和摘要均使用原始字节。
+
+双方取同一次真实 TLS 握手的 ClientHello.random 与最终 ServerHello.random（各 32 字节）。遇到 HelloRetryRequest 时等待最终 ServerHello。服务端从双向透传数据中读取这两个值，缺失时只做透传。
 
 ```text
-transcript_salt = client_random (32B) || server_random (32B)
-
-# 一次性引导密钥（固定使用 ChaCha20-Poly1305，天然防重放）
-boot_prk = HKDF-Extract(salt = transcript_salt, ikm = server_pub)
-boot_key = HKDF-Expand(boot_prk, info = "mio-v4-boot-key", len = 32)
-boot_iv  = HKDF-Expand(boot_prk, info = "mio-v4-boot-iv",  len = 12)
-
-# 数据隧道会话密钥（X25519 临时 ECDH）
-shared_secret = X25519(eph_priv, peer_eph_pub)
-session_prk   = HKDF-Extract(salt = transcript_salt, ikm = shared_secret)
-
-c2s_key = HKDF-Expand(session_prk, "mio-v4-c2s-key", key_len)
-c2s_iv  = HKDF-Expand(session_prk, "mio-v4-c2s-iv",  12)
-s2c_key = HKDF-Expand(session_prk, "mio-v4-s2c-key", key_len)
-s2c_iv  = HKDF-Expand(session_prk, "mio-v4-s2c-iv",  12)
+salt     = client_random || server_random
+boot_prk = Extract(salt, server_pub)
+boot_key = Expand(boot_prk, "mio-v4-boot-key", 32)
+boot_iv  = Expand(boot_prk, "mio-v4-boot-iv", 12)
 ```
+
+引导材料可由公开信息计算，仅用于第 3 节的切换记录封装。引导记录校验成功不能证明身份、保密性或新鲜性。切换记录禁止携带目标地址、代理载荷和任何秘密。每次握手最多发送一次请求和一次响应，失败重试必须新建连接。
+
+### 2.3 TCP 服务端签名与会话派生
+
+按 §3.2、§3.3 取切换记录解封后的完整明文。令 `req` 为请求明文，`resp0` 为将响应明文中 64 字节签名区全部置零后的结果。两者均包含实际填充长度和填充字节。服务端先确定填充再签名。以下 `u16` 为两字节大端无符号长度，`len` 取字节数。
+
+```text
+th = SHA256("mio-v4-tcp" || salt || server_pub ||
+            u16(len(req)) || req || u16(len(resp0)) || resp0)
+ServerSig = Ed25519.Sign(server_priv, "mio-v4-server-auth" || th)
+```
+
+客户端使用自己发送的原始请求明文、收到的响应和本地固定的公钥重算摘要，以该公钥验证普通 Ed25519 签名。任何格式、版本、套件或签名错误均关闭连接，不发送业务数据。禁止信任对端临时提供的身份公钥。
+
+```text
+shared      = X25519(local_eph_priv, peer_eph_pub)
+session_prk = Extract(th, shared)
+c2s_key     = Expand(session_prk, "mio-v4-c2s-key", 32)
+c2s_iv      = Expand(session_prk, "mio-v4-c2s-iv", 12)
+s2c_key     = Expand(session_prk, "mio-v4-s2c-key", 32)
+s2c_iv      = Expand(session_prk, "mio-v4-s2c-iv", 12)
+```
+
+客户端使用 ServerEph，服务端使用 ClientEph 作为对端临时公钥。`c2s` 为客户端写、服务端读，`s2c` 反向。两个方向各自从序号零开始，不沿用引导序号。派生完成即释放临时私钥、共享秘密和中间密钥的引用，禁止记录密钥材料。
+
+服务端须验证首条客户端会话记录的 AEAD 标签后才处理其明文，禁止仅凭切换请求拨号或转发。会话记录按序验证，标签失败立即关闭连接，禁止回落或重置序号。重放旧切换请求仍可能引发握手开销，新的服务端临时密钥使旧会话记录无法用于新连接。
+
+### 2.4 QUIC 密钥边界
+
+由 [QUIC TLS](https://www.rfc-editor.org/rfc/rfc9001#section-5) 和 [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446#section-7.1) 管理握手密钥、流量密钥和更新。不得复用 TCP 引导材料、临时密钥或会话密钥。客户端须完成握手并通过 §4.1 身份校验后才发起模式协商。禁止使用 0-RTT 发送协商请求和代理数据。
 
 ---
 
@@ -86,39 +106,43 @@ s2c_iv  = HKDF-Expand(session_prk, "mio-v4-s2c-iv",  12)
 
 ### 3.2 后握手切换请求（`SwitchRequest`，客户端 → 服务端）
 
-使用 `boot_key`、`boot_iv`（`seq = 0`）以 `ChaCha20-Poly1305` 加密：
+使用 `boot_key`、`boot_iv`（`seq = 0`）以 `AES-256-GCM` 加密：
 
 ```text
-+---------+---------+----------------+----------------+----------------+---------+----------+
-| Ver(1B) | Cid(1B) | ClientEph(32B) | ClientPub(32B) | ClientSig(64B) | PadLen  | Padding  |
-|  0x04   | Cipher  |  X25519 Pub    |  Ed25519 Pub   |  Ed25519 Sig   | (2B,BE) | (var)    |
-+---------+---------+----------------+----------------+----------------+---------+----------+
+Ver(1B) || Cid(1B) || ClientEph(32B) || PadLen(2B,BE) || Padding(PadLen B)
 ```
 
-- `Ver`：固定 `0x04`。
-- `Cid`：客户端首选 AEAD 套件（`0x01` 或 `0x02`）。
-- `ClientSig`：`Ed25519.Sign(client_priv, "mio-v4-client-auth" || client_random || server_random || ClientEph || server_pub || Cid)`。
+- `Ver` 固定为 `0x04`。`Cid` 固定为 `0x03`，服务端不得替换。
+- `ClientEph` 为客户端本次临时公钥。请求和响应均须严格检查剩余长度等于 PadLen，拒绝截断和尾随数据。
 - `PadLen` + `Padding`：拟真随机填充，使外层 `0x17` 记录总长落在正常 TLS 握手后首个应用数据包的典型长度分布区间内（如 256 ~ 1400 字节）。
 
 **服务端试解密与无损回落规则**：
 
-- 服务端在观测到伪装站 `ServerHello` 后，对客户端发来的**前 2 条** `0x17` 记录（兼容 TLS 1.3 客户端 `Finished` 消息）依次用 `boot_key` 尝试解密并校验 `Ver == 0x04`、`ClientPub ∈ ACL`、`ClientSig` 有效。
-- 校验通过：立刻关闭伪装站连接，回复 `SwitchResponse`，双方切入单层 AEAD 隧道。
+- 服务端在观测到伪装站最终 `ServerHello` 后，对客户端发来的**前 2 条** `0x17` 记录（兼容 TLS 1.3 客户端 `Finished` 消息）依次用 `boot_key` 尝试解密并按 §2 和本节校验请求格式、版本、套件和临时交换结果。
+- 校验通过：停止下行观察，关闭伪装站连接，等待转发结束并保留预读数据，回复 `SwitchResponse`，客户端完成 §2.3 验签和派生后切入单层 AEAD 隧道。
 - 校验失败：将该原始 `0x17` 记录无损转发至伪装站点（使用配置的伪装端口，未配置则复用服务端监听端口）；前 2 条均失败后永久退出拦截，剩余生命周期纯透传。
+
+**异常处理边界**
+
+- 接通 dest 后，上行握手检测窗口为 10 秒，分段到达不刷新计时。等待客户端数据超时则结束检测，清除检测期限，将全部预读和后续原始字节透传至当前 dest。主动取消仍优先关闭连接。
+
+- 接管前，大版本不一致、套件不支持或客户端格式错误不得建立 MIO 会话。完整记录按前述规则回落。已确定无法继续判定时，停止双向观察，将缓冲区中尚未转发的原始字节及后续数据按序送往当前 dest。禁止重复发送或重新拨号重放前缀。
+- 客户端提前半关闭时尽可能送完已收字节并向目标半关闭写端，仍可返回目标响应。连接重置、目标不可用、转发失败、主动取消或本地内部错误时关闭连接，释放资源。
+- 接管后不再回落。签名、版本、套件或会话记录验证失败时终止连接。禁止向 dest 发送代理目标、解密后的数据或为错误恢复而重放请求。释放临时密钥引用、缓冲区与后台任务。日志不得包含私钥、会话密钥、原始握手或未经筛选的对端数据。
 
 ### 3.3 后握手切换响应（`SwitchResponse`，服务端 → 客户端）
 
-使用 `boot_key`、`boot_iv XOR 1`（`seq = 1`）加密：
+使用 `boot_key`、`boot_iv XOR 1`（`seq = 1`）以 `AES-256-GCM` 加密：
 
 ```text
 +---------+---------+----------------+----------------+---------+----------+
 | Ver(1B) | Cid(1B) | ServerEph(32B) | ServerSig(64B) | PadLen  | Padding  |
-|  0x04   | Cipher  |  X25519 Pub    |  Ed25519 Sig   | (2B,BE) | (var)    |
+|  0x04   |  0x03   |  X25519 Pub    |  Ed25519 Sig   | (2B,BE) | (var)    |
 +---------+---------+----------------+----------------+---------+----------+
 ```
 
-- `Cid`：服务端最终选定的 AEAD 套件。
-- `ServerSig`：`Ed25519.Sign(server_priv, "mio-v4-server-auth" || client_random || server_random || ClientEph || ServerEph || ClientPub || Cid)`。
+- `Cid`：必须与请求完全相同。
+- `Ver` 必须为 `0x04`，`ServerEph` 为服务端本次临时公钥，`ServerSig` 按 §2.3 生成和验证。客户端按 §2.3 完成认证与派生后才进入 HTTP/2。
 
 ### 3.4 TCP 隧道内层帧（单层 AEAD 明文，承载 HTTP/2 与类 AnyTLS 填充）
 
@@ -178,29 +202,29 @@ QUIC 路径直接使用 Go 原生 QUIC（RFC 9000）与内置 TLS 1.3，**严禁
 ### 4.1 TLS 1.3 证书与预共享公钥校验
 
 - 服务端启动时使用 Ed25519 私钥在内存中签发自签 X.509 证书，ALPN 为 `h3`。
-- 客户端握手时跳过系统 CA 与域名校验，提取服务端叶证书中的 Ed25519 公钥并与本地预配置 `server_pub` 逐字节比对，不相等则立即断开。
+- 客户端握手时跳过系统 CA 与域名校验，提取服务端叶证书中的 Ed25519 公钥并与本地预配置 `server_pub` 逐字节比对，缺失、类型错误或不相等则立即断开。必须保留 TLS 对服务端握手签名和 Finished 的验证。恢复连接也必须绑定当前固定公钥，无法确认时须重新完整握手。
 
-### 4.2 HTTP/3 客户端认证与伪装回落
+### 4.2 HTTP/3 模式协商与伪装回落
 
-QUIC 建连完成后，客户端通过 HTTP/3 发送认证请求（对齐 Hysteria 2 `/auth` 语义）：
+QUIC 建连完成后，客户端通过 HTTP/3 发送模式协商请求（对齐 Hysteria 2 `/auth` 语义）：
 
 - **请求行与头部**：
   - `:method`: `POST`
   - `:authority`: 伪装站点域名
   - `:path`: `/auth`
-  - `MIO-Auth`: `<base64(ClientPub(32B) || ClientSig(64B))>`
-    - 其中 `ClientSig` 为客户端 Ed25519 私钥对本次 TLS 1.3 连接导出材料 `ExportKeyingMaterial("mio-v4-quic-auth", nil, 32)` 的签名，绑定单次连接防重放。
+  - 客户端无需提供身份凭据。服务端按方法、目标域名、路径和协商参数识别请求，成功响应仅表示可使用代理模式。
   - `MIO-CC-RX`: 客户端期望最大接收速率（十进制字节/秒，`0` 表示由拥塞控制自动探测）。
-  - `MIO-Padding`: 随机长度 ASCII 填充字符串，打散认证包特征。
-- **认证成功响应**：
+  - `MIO-Padding`: 随机长度 ASCII 填充字符串，打散协商包特征。
+
+- **协商成功响应**：
   - HTTP/3 状态码：`233`
   - 响应头：`MIO-UDP: true`、`MIO-CC-RX: <服务端接收速率>`、`MIO-Padding: <随机填充>`
-- **认证失败或普通 HTTP/3 请求**：
+- **协商失败或普通 HTTP/3 请求**：
   - 服务端不返回 `233`，直接将该 HTTP/3 请求反向代理转发至伪装站点（使用配置的伪装端口，未配置则复用监听端口）。
 
 ### 4.3 QUIC 原生双向流（TCP 代理，对齐 Hysteria 2）
 
-认证通过后，每个 TCP 代理请求直接打开一条独立 QUIC 双向流，使用 QUIC Varint（RFC 9000 §16）标识帧类型，与 HTTP/3 控制流不冲突：
+协商成功后，每个 TCP 代理请求直接打开一条独立 QUIC 双向流，使用 QUIC Varint（RFC 9000 §16）标识帧类型，与 HTTP/3 控制流不冲突：
 
 **客户端请求（TCPRequest）**：
 
@@ -224,7 +248,7 @@ QUIC 建连完成后，客户端通过 HTTP/3 发送认证请求（对齐 Hyster
 
 ### 4.4 QUIC Datagram（UDP 代理，对齐 Hysteria 2）
 
-认证通过后，UDP 数据报通过 QUIC Datagram（RFC 9221）承载，避免可靠流重传导致的队头阻塞：
+协商成功后，UDP 数据报通过 QUIC Datagram（RFC 9221）承载，避免可靠流重传导致的队头阻塞：
 
 ```text
 +---------------+---------------+------------+--------------+------------------+--------------+-----------+
@@ -276,6 +300,6 @@ stateDiagram-v2
 2. **热路径零分配与原地加解密**：
    - TCP AEAD 读写与 QUIC 流拷贝必须复用 `sync.Pool` 固定缓冲池（16 KiB / 32 KiB），AEAD `Seal`/`Open` 尽量原地操作，禁止每包 `make([]byte, ...)`。
 3. **无跨连接全局锁**：
-   - 4 条 HTTP/2 连接的调度与数据转发路径中，禁止持有全局 ACL 锁或全局统计互斥锁（统计指标使用原子计数 `atomic`）。
+   - 4 条 HTTP/2 连接的调度与数据转发路径中，禁止持有全局统计互斥锁（统计指标使用原子计数 `atomic`）。
 4. **冷路径彻底旁路**：
-   - 伪装站透明转发与 `client_random/server_random` 提取、前 2 条 `0x17` 试解密、Ed25519 验签、HTTP/3 认证与回落代理均属于冷路径，认证完成后热路径循环不得再触碰任何冷路径状态。
+   - 伪装站透明转发与 `client_random/server_random` 提取、前 2 条 `0x17` 试解密、Ed25519 验签、HTTP/3 模式协商与回落代理均属于冷路径，握手与协商完成后热路径循环不得再触碰任何冷路径状态。

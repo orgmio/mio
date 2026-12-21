@@ -8,11 +8,13 @@ import (
 	"runtime/debug"
 	"strings"
 
+	"github.com/orgmio/mio/protocol"
+
 	"github.com/spf13/cobra"
 )
 
 const Version = "2.0.0"
-const ProtocolVersion = "4.0.0"
+const ProtocolVersion = protocol.Version
 
 func getVersion() *cobra.Command {
 	var nameOnly bool
@@ -48,7 +50,7 @@ func versionInfo() string {
 	if revision == "" {
 		revision = sourceRevision()
 	}
-	return fmt.Sprintf("mio version %s\n\nEnvironment: %s %s/%s\nRevision: %s\nCGO: %s",
+	return fmt.Sprintf("mio version %s\nProtocol version: "+ProtocolVersion+"\n\nEnvironment: %s %s/%s\nRevision: %s\nCGO: %s",
 		Version, runtime.Version(), runtime.GOOS, runtime.GOARCH, revision, cgo)
 }
 

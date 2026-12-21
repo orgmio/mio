@@ -12,13 +12,13 @@ transport = "auto"
 
 ## 两个开关分别控制什么
 
-| 设置 | 作用 |
-| --- | --- |
+| 设置                         | 作用                                                                           |
+| ---------------------------- | ------------------------------------------------------------------------------ |
 | `socks5_udp = false`（默认） | 本地 SOCKS5 接受 TCP CONNECT，拒绝 UDP ASSOCIATE。mio 仍可使用 QUIC 连接服务端 |
-| `socks5_udp = true` | 本地 SOCKS5 同时接受 TCP CONNECT 和 UDP ASSOCIATE |
-| `transport = "auto"`（默认） | 首次建连优先尝试 TCP，后台探测 QUIC。可用性和测速结果影响后续新请求的选路 |
-| `transport = "tcp"` | 客户端和服务端之间只使用 TCP |
-| `transport = "udp"` | 客户端和服务端之间只使用 QUIC，需要服务端监听 UDP |
+| `socks5_udp = true`          | 本地 SOCKS5 同时接受 TCP CONNECT 和 UDP ASSOCIATE                              |
+| `transport = "auto"`（默认） | 首次建连优先尝试 TCP，后台探测 QUIC。可用性和测速结果影响后续新请求的选路      |
+| `transport = "tcp"`          | 客户端和服务端之间只使用 TCP                                                   |
+| `transport = "udp"`          | 客户端和服务端之间只使用 QUIC，需要服务端监听 UDP                              |
 
 例如，`socks5_udp = true` 配合 `transport = "tcp"` 时，应用可以发 UDP 数据报。mio 在 TCP 流上逐条传输这些数据报，服务端再通过 UDP 发往目标。
 

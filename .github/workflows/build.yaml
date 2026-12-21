@@ -1,7 +1,7 @@
 name: La habitacion
 
 on:
-  #push:
+  push:
   workflow_dispatch:
 permissions:
   contents: write
@@ -58,7 +58,8 @@ jobs:
         id: get_version
         shell: bash
         run: |
-          echo "version=$(grep 'const Version' cmd/version.go | cut -d'"' -f2)" >> $GITHUB_OUTPUT
+          version=$(grep '^const Version = "' command/version.go | cut -d'"' -f2)
+          echo "version=${version:?Missing command.Version}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@main
@@ -94,6 +95,7 @@ jobs:
         uses: softprops/action-gh-release@master
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
+          prerelease: true
           files: mio-${{ matrix.dickname }}
           body: |
             # 📝 更新日志
