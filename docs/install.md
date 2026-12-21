@@ -15,7 +15,7 @@
 在使用 systemd 的 Debian 或 Ubuntu 上以 root 运行。需要 `ss`（iproute2）和 `flock`（util-linux）。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-install.sh -o mio-install.sh && bash mio-install.sh
+curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/stable/docs/scripts/mio-install.sh -o mio-install.sh && bash mio-install.sh
 ```
 
 再次运行脚本会保留已有配置。安装脚本通过 `mio node-info --details` 读取传输模式和实际目标端口。旧版本缺少这个选项时，脚本会提示手动核对配置，并跳过自动添加 UFW 规则。已有的防火墙规则会保留。
@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scr
 客户端脚本直接用 Bash 解析[分享链接](share-uri.md)。用服务端输出的完整链接替换示例。若自动获取公网地址失败，请手动替换链接中的服务器 IP。分享链接包含访问凭据，请妥善保存。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/main/docs/scripts/mio-client.sh -o mio-client.sh && bash mio-client.sh 'mio://...'
+curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/stable/docs/scripts/mio-client.sh -o mio-client.sh && bash mio-client.sh 'mio://...'
 ```
 
 首次连接可用 `MIO_SOCKS_PORT` 指定本地端口。之后用 `bash mio-client.sh test` 验证已配置端口的出口，`stop` 停止客户端，`uninstall` 删除受管客户端文件。出口验证失败时脚本会返回非零状态，已启动的客户端会保留，便于查看 `~/.mio/mio.log`。
