@@ -31,14 +31,17 @@ func isFullMode() bool {
 }
 
 type resUsage struct {
-	cpuSec  float64
-	peakRSS uint64
+	cpuSec     float64
+	peakRSS    uint64
+	totalAlloc uint64
 }
 
 func takeUsage() resUsage {
 	var ru syscall.Rusage
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-		return resUsage{}
+		return resUsage{totalAlloc: ms.TotalAlloc}
 	}
 	cpu := float64(ru.Utime.Sec) + float64(ru.Utime.Usec)/1e6 +
 		float64(ru.Stime.Sec) + float64(ru.Stime.Usec)/1e6
@@ -47,7 +50,14 @@ func takeUsage() resUsage {
 		// Linux Maxrss 单位为 KiB，统一换算为字节。
 		rss *= 1024
 	}
-	return resUsage{cpuSec: cpu, peakRSS: rss}
+	return resUsage{cpuSec: cpu, peakRSS: rss, totalAlloc: ms.TotalAlloc}
+}
+
+func allocMBPerSec(before, after resUsage, d time.Duration) float64 {
+	if d <= 0 || after.totalAlloc < before.totalAlloc {
+		return 0
+	}
+	return float64(after.totalAlloc-before.totalAlloc) / (1 << 20) / d.Seconds()
 }
 
 func cpuSecPerGiB(before, after resUsage, bytes int64) float64 {
@@ -338,8 +348,11 @@ func runUpload(dial func(context.Context, string) (net.Conn, error), target stri
 		rem -= int64(n)
 	}
 	var ack [1]byte
-	if _, err := io.ReadFull(c, ack[:]); err != nil || ack[0] != 'K' {
+	if _, err := io.ReadFull(c, ack[:]); err != nil {
 		return 0, err
+	}
+	if ack[0] != 'K' {
+		return 0, errors.New("上传确认错误")
 	}
 	return time.Since(start), nil
 }
@@ -406,3 +419,8 @@ func (w quicPathWrap) OpenUDP(ctx context.Context) (client.Association, error) {
 }
 func (w quicPathWrap) Closed() bool { return w.s.Closed() }
 func (w quicPathWrap) Close() error { return w.s.Close() }
+
+func (w quicPathWrap) LinkStats() client.LinkStats {
+	s := w.s.Stats()
+	return client.LinkStats{Acked: s.Acked, Lost: s.Lost, SRTT: s.SRTT, MinRTT: s.MinRTT}
+}

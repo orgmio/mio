@@ -68,8 +68,8 @@ func TestMatrixL2Throughput(t *testing.T) {
 			totalBytes *= 2
 		}
 		rate := mbps(totalBytes, elapsed)
-		t.Logf("[L2] %-10s | %-8s | %2d streams | %8.1f Mbps | CPU: %5.2f s/GiB | PeakRSS: %6.1f MiB | errs=%d",
-			name, dir, streams, rate, cpuSecPerGiB(before, after, totalBytes), float64(after.peakRSS)/(1<<20), errs.Load())
+		t.Logf("[L2] %-10s | %-8s | %2d streams | %8.1f Mbps | CPU: %5.2f s/GiB | Alloc: %6.1f MB/s | PeakRSS: %6.1f MiB | errs=%d",
+			name, dir, streams, rate, cpuSecPerGiB(before, after, totalBytes), allocMBPerSec(before, after, elapsed), float64(after.peakRSS)/(1<<20), errs.Load())
 		return rate
 	}
 
@@ -124,6 +124,9 @@ func TestMatrixL2Throughput(t *testing.T) {
 					return
 				}
 				defer assoc.Close()
+				// 丢失任一分片时接收可能一直阻塞，给每个会话设置总时限。
+				timeout := time.AfterFunc(15*time.Second, func() { assoc.Close() })
+				defer timeout.Stop()
 				payload := bytes.Repeat([]byte("u"), tc.pktSize)
 				buf := make([]byte, 4096)
 				for range tc.count {
@@ -133,7 +136,7 @@ func TestMatrixL2Throughput(t *testing.T) {
 						return
 					}
 					n, _, err := assoc.Receive(buf)
-					if err != nil || n != tc.pktSize {
+					if err != nil || n != tc.pktSize || !bytes.Equal(buf[:n], payload) {
 						t.Errorf("UDP recv: n=%d err=%v", n, err)
 						return
 					}
@@ -221,33 +224,41 @@ func TestMatrixL3Experience(t *testing.T) {
 	}
 	defer quicSess.Close()
 
-	// 冷连接采样（每次新建隧道/QUIC 会话）
-	coldTCP := make([]time.Duration, 0, 5)
-	coldQUIC := make([]time.Duration, 0, 5)
-	for range 5 {
-		p := env.newTCPPool(protocol.DefaultPadding())
-		ttfb, _, err := runDownload(p.DialTCP, env.targetTCPAddr, 4096)
+	// 冷连接采样：严格把完整建连（含 QUIC TLS+/auth 或 TCP 隧道+H2 建连）计入 TTFB 计时起点。
+	coldIters := 5
+	if full {
+		coldIters = 10
+	}
+	coldTCP := make([]time.Duration, 0, coldIters)
+	coldQUIC := make([]time.Duration, 0, coldIters)
+	newColdPool := env.coldPool(t)
+	for range coldIters {
+		p := newColdPool()
+		ttfbTCP, _, err := runDownload(p.DialTCP, env.targetTCPAddr, 4096)
 		_ = p.Close()
 		if err != nil {
 			t.Fatal(err)
 		}
-		coldTCP = append(coldTCP, ttfb)
+		coldTCP = append(coldTCP, ttfbTCP)
 
+		q0 := time.Now()
 		qs, err := env.dialQUIC(env.ctx, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		handshake := time.Since(q0)
 		ttfbQ, _, err := runDownload(qs.DialTCP, env.targetTCPAddr, 4096)
+		ttfbQ += handshake
 		_ = qs.Close()
 		if err != nil {
 			t.Fatal(err)
 		}
 		coldQUIC = append(coldQUIC, ttfbQ)
 	}
-	t.Logf("[L3] TTFB tcp-h2-cold    (n=5): p50=%v p95=%v p99=%v",
-		percentile(coldTCP, 0.50), percentile(coldTCP, 0.95), percentile(coldTCP, 0.99))
-	t.Logf("[L3] TTFB quic-cold      (n=5): p50=%v p95=%v p99=%v",
-		percentile(coldQUIC, 0.50), percentile(coldQUIC, 0.95), percentile(coldQUIC, 0.99))
+	t.Logf("[L3] TTFB tcp-h2-cold    (n=%d): p50=%v p95=%v p99=%v",
+		coldIters, percentile(coldTCP, 0.50), percentile(coldTCP, 0.95), percentile(coldTCP, 0.99))
+	t.Logf("[L3] TTFB quic-cold      (n=%d): p50=%v p95=%v p99=%v",
+		coldIters, percentile(coldQUIC, 0.50), percentile(coldQUIC, 0.95), percentile(coldQUIC, 0.99))
 
 	measureTTFB("tcp-h2-reused", false, tcpPool.DialTCP, 20)
 	measureTTFB("quic-reused", false, quicSess.DialTCP, 20)
@@ -404,32 +415,61 @@ func TestMatrixL3Experience(t *testing.T) {
 	}
 	kaWG.Wait()
 
-	// 5. 类 AnyTLS 填充对照实验（开启填充 vs 关闭填充，稳态大流量下载损耗对比）
+	// 5. 类 AnyTLS 填充对照实验（交替 5 轮采样消除冷热顺序偏置，按中位数对比稳态损耗）
 	bulkSize := int64(16 << 20)
+	rounds := 3
 	if full {
 		bulkSize = 64 << 20
+		rounds = 5
 	}
 	poolOn := env.newTCPPool(protocol.DefaultPadding())
 	defer poolOn.Close()
 	poolOff := env.newTCPPool(nil)
 	defer poolOff.Close()
 
-	// 预热过 stop=8 窗口后对比稳态大流下载
-	_, _, _ = runDownload(poolOn.DialTCP, env.targetTCPAddr, 64<<10)
-	_, _, _ = runDownload(poolOff.DialTCP, env.targetTCPAddr, 64<<10)
+	// 双方同样预热过 stop=8 窗口并进入稳态
+	for range 2 {
+		if _, _, err := runDownload(poolOn.DialTCP, env.targetTCPAddr, 2<<20); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := runDownload(poolOff.DialTCP, env.targetTCPAddr, 2<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	_, durOff, err := runDownload(poolOff.DialTCP, env.targetTCPAddr, bulkSize)
-	if err != nil {
-		t.Fatal(err)
+	offDurs := make([]time.Duration, 0, rounds)
+	onDurs := make([]time.Duration, 0, rounds)
+	for i := range rounds {
+		if i%2 == 0 {
+			_, dOff, err := runDownload(poolOff.DialTCP, env.targetTCPAddr, bulkSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, dOn, err := runDownload(poolOn.DialTCP, env.targetTCPAddr, bulkSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offDurs = append(offDurs, dOff)
+			onDurs = append(onDurs, dOn)
+		} else {
+			_, dOn, err := runDownload(poolOn.DialTCP, env.targetTCPAddr, bulkSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, dOff, err := runDownload(poolOff.DialTCP, env.targetTCPAddr, bulkSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offDurs = append(offDurs, dOff)
+			onDurs = append(onDurs, dOn)
+		}
 	}
-	_, durOn, err := runDownload(poolOn.DialTCP, env.targetTCPAddr, bulkSize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rateOff, rateOn := mbps(bulkSize, durOff), mbps(bulkSize, durOn)
+	medOff := percentile(offDurs, 0.50)
+	medOn := percentile(onDurs, 0.50)
+	rateOff, rateOn := mbps(bulkSize, medOff), mbps(bulkSize, medOn)
 	lossPct := (rateOff - rateOn) / rateOff * 100
-	t.Logf("[L3] Padding steady-state (%d MiB): off=%.1f Mbps on=%.1f Mbps delta=%.2f%%",
-		bulkSize>>20, rateOff, rateOn, lossPct)
+	t.Logf("[L3] Padding steady-state (%d MiB, %d interleaved rounds): off=%.1f Mbps on=%.1f Mbps loss=%.2f%%",
+		bulkSize>>20, rounds, rateOff, rateOn, lossPct)
 }
 
 // TestMatrixL4WeakNetAndHappyEyeballs 执行 BENCHMARK.md L4：确定性弱网与 Happy Eyeballs 切换专项。
@@ -442,16 +482,18 @@ func TestMatrixL4WeakNetAndHappyEyeballs(t *testing.T) {
 	bulkSize := int64(2 << 20)
 	shortN := 10
 	if full {
-		bulkSize = 8 << 20
+		bulkSize = 64 << 20
 		shortN = 20
 	}
 	for _, loss := range lossLevels {
-		netem, err := NewUDPNetem(env.quicServerAddr, NetemConfig{
+		cfg := NetemConfig{
 			Seed:     20261221,
 			RTT:      100 * time.Millisecond,
 			RateBps:  100 * 1_000_000 / 8, // 100 Mbps
 			LossRate: loss,
-		})
+		}
+		env.measureWeakTCP(t, cfg, bulkSize, shortN)
+		netem, err := NewUDPNetem(env.quicServerAddr, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -479,9 +521,9 @@ func TestMatrixL4WeakNetAndHappyEyeballs(t *testing.T) {
 		}
 		_ = sess.Close()
 		_ = netem.Close()
-		t.Logf("[L4] QUIC+cubo RTT=100ms 100Mbps loss=%4.1f%% | bulk=%.1f Mbps | short100KiB P95=%v fail=%d/%d | netem drop=%d/%d",
+		t.Logf("[L4] QUIC+cubo RTT=100ms 100Mbps loss=%4.1f%% | bulk=%.1f Mbps | short100KiB P95=%v fail=%d/%d | randDrop=%d qDrop=%d total=%d",
 			loss*100, mbps(bulkSize, dur), percentile(shortDurs, 0.95), shortFail, shortN,
-			netem.Dropped.Load(), netem.Forwarded.Load()+netem.Dropped.Load())
+			netem.RandomDropped.Load(), netem.QueueDropped.Load(), netem.Forwarded.Load()+netem.Dropped.Load())
 	}
 
 	// 2. 带宽骤降与恢复（300 Mbps -> 50 Mbps -> 300 Mbps）
@@ -570,10 +612,33 @@ func TestMatrixL4WeakNetAndHappyEyeballs(t *testing.T) {
 		t.Fatalf("expected QUIC_ACTIVE, got %v", router.State())
 	}
 
-	// (b) 软干扰（注入 10% 丢包 + 连续劣化窗口）触发主动软降级切回 TCP
+	// (b) 注入 10% 丢包，持续上行产生真实 ACK 与丢包样本，由生产选路器决定何时降级。
+	stream, err := router.DialTCP(env.ctx, env.targetTCPAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	heNetem.SetLoss(0.10)
-	router.ReportQUICQuality(0.10, 120*time.Millisecond)
-	router.ReportQUICQuality(0.12, 130*time.Millisecond)
+	var req [9]byte
+	req[0] = 'U'
+	binary.BigEndian.PutUint64(req[1:], 1<<36)
+	if _, err := stream.Write(req[:]); err != nil {
+		stream.Close()
+		t.Fatal(err)
+	}
+	if err := stream.SetWriteDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		stream.Close()
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32<<10)
+	for router.State() == client.StateQUICActive {
+		if _, err = stream.Write(buf); err != nil {
+			break
+		}
+	}
+	stream.Close()
+	if router.State() != client.StateQUICBroken && err != nil {
+		t.Fatalf("弱网上行失败 %v", err)
+	}
 	if router.State() != client.StateQUICBroken {
 		t.Fatalf("expected QUIC_BROKEN after soft interference, got %v", router.State())
 	}

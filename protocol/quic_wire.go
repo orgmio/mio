@@ -188,6 +188,20 @@ type QUICDatagram struct {
 	Payload   []byte
 }
 
+// QUICDatagramRaw 与 QUICDatagram 等价，但 Addr 直接引用原始缓冲区切片，避免热路径字符串分配。
+type QUICDatagramRaw struct {
+	SessionID uint32
+	PacketID  uint16
+	FragID    uint8
+	FragCount uint8
+	Addr      []byte
+	Payload   []byte
+}
+
+var dgramSendPool = sync.Pool{
+	New: func() any { return new([1500]byte) },
+}
+
 // EncodeDatagram 将单个 QUIC Datagram 编码写入 dst，返回总字节数。
 func EncodeDatagram(dst []byte, d QUICDatagram) (int, error) {
 	if len(d.Addr) == 0 || len(d.Addr) > maxQUICAddrLen || d.FragCount == 0 || d.FragID >= d.FragCount {
@@ -210,7 +224,55 @@ func EncodeDatagram(dst []byte, d QUICDatagram) (int, error) {
 	return off + len(d.Payload), nil
 }
 
-// DecodeDatagram 从原始 QUIC Datagram 字节切片原地解析头部和负载（零拷贝 Payload）。
+func encodeDatagramBytes(dst []byte, sessionID uint32, packetID uint16, fragID, fragCount uint8, addr, payload []byte) (int, error) {
+	if len(addr) == 0 || len(addr) > maxQUICAddrLen || fragCount == 0 || fragID >= fragCount {
+		return 0, ErrInvalidRequest
+	}
+	addrVarLen := quicvarint.Len(uint64(len(addr)))
+	need := 8 + addrVarLen + len(addr) + len(payload)
+	if len(dst) < need {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint32(dst[0:4], sessionID)
+	binary.BigEndian.PutUint16(dst[4:6], packetID)
+	dst[6] = fragID
+	dst[7] = fragCount
+	h := quicvarint.Append(dst[8:8], uint64(len(addr)))
+	off := 8 + len(h)
+	copy(dst[off:], addr)
+	off += len(addr)
+	copy(dst[off:], payload)
+	return off + len(payload), nil
+}
+
+// DecodeDatagramRaw 原地解析 QUIC Datagram（零堆分配，Addr 与 Payload 均切片自 raw）。
+func DecodeDatagramRaw(raw []byte) (QUICDatagramRaw, error) {
+	if len(raw) < 9 {
+		return QUICDatagramRaw{}, ErrInvalidRequest
+	}
+	d := QUICDatagramRaw{
+		SessionID: binary.BigEndian.Uint32(raw[0:4]),
+		PacketID:  binary.BigEndian.Uint16(raw[4:6]),
+		FragID:    raw[6],
+		FragCount: raw[7],
+	}
+	if d.FragCount == 0 || d.FragID >= d.FragCount {
+		return QUICDatagramRaw{}, ErrInvalidRequest
+	}
+	addrLen, n, err := quicvarint.Parse(raw[8:])
+	if err != nil || addrLen == 0 || addrLen > maxQUICAddrLen {
+		return QUICDatagramRaw{}, ErrInvalidRequest
+	}
+	off := 8 + n
+	if off+int(addrLen) > len(raw) {
+		return QUICDatagramRaw{}, ErrInvalidRequest
+	}
+	d.Addr = raw[off : off+int(addrLen)]
+	d.Payload = raw[off+int(addrLen):]
+	return d, nil
+}
+
+// DecodeDatagram 从原始 QUIC Datagram 字节切片解析头部和负载。
 func DecodeDatagram(raw []byte) (QUICDatagram, error) {
 	if len(raw) < 9 {
 		return QUICDatagram{}, ErrInvalidRequest
@@ -237,8 +299,13 @@ func DecodeDatagram(raw []byte) (QUICDatagram, error) {
 	return d, nil
 }
 
-// SendFragmentedDatagram 按 maxSize 切分并发送 QUIC Datagram（未超 MTU 时单片直发）。
+// SendFragmentedDatagram 按 maxSize 切分并发送 QUIC Datagram（复用池化发送缓冲，零额外拷贝）。
 func SendFragmentedDatagram(send func([]byte) error, sessionID uint32, packetID uint16, addr string, payload []byte, maxSize int) error {
+	return SendFragmentedDatagramBytes(send, sessionID, packetID, []byte(addr), payload, maxSize)
+}
+
+// SendFragmentedDatagramBytes 与 SendFragmentedDatagram 等价，直接接收字节切片地址以避免字符串分配。
+func SendFragmentedDatagramBytes(send func([]byte) error, sessionID uint32, packetID uint16, addr, payload []byte, maxSize int) error {
 	if len(addr) == 0 || len(addr) > maxQUICAddrLen {
 		return ErrInvalidRequest
 	}
@@ -249,17 +316,19 @@ func SendFragmentedDatagram(send func([]byte) error, sessionID uint32, packetID 
 	if headLen >= maxSize {
 		return errors.New("QUIC datagram header exceeds MTU")
 	}
+
+	var buf []byte
+	if maxSize <= 1500 {
+		pooled := dgramSendPool.Get().(*[1500]byte)
+		defer dgramSendPool.Put(pooled)
+		buf = pooled[:maxSize]
+	} else {
+		buf = make([]byte, maxSize)
+	}
+
 	maxChunk := maxSize - headLen
 	if len(payload) <= maxChunk {
-		buf := make([]byte, headLen+len(payload))
-		n, err := EncodeDatagram(buf, QUICDatagram{
-			SessionID: sessionID,
-			PacketID:  packetID,
-			FragID:    0,
-			FragCount: 1,
-			Addr:      addr,
-			Payload:   payload,
-		})
+		n, err := encodeDatagramBytes(buf, sessionID, packetID, 0, 1, addr, payload)
 		if err != nil {
 			return err
 		}
@@ -270,25 +339,15 @@ func SendFragmentedDatagram(send func([]byte) error, sessionID uint32, packetID 
 	if fragCount > maxQUICFragments {
 		return errors.New("UDP payload exceeds max QUIC datagram fragments")
 	}
-	buf := make([]byte, maxSize)
 	for i := range fragCount {
 		start := i * maxChunk
 		end := min(start+maxChunk, len(payload))
-		n, err := EncodeDatagram(buf, QUICDatagram{
-			SessionID: sessionID,
-			PacketID:  packetID,
-			FragID:    uint8(i),
-			FragCount: uint8(fragCount),
-			Addr:      addr,
-			Payload:   payload[start:end],
-		})
+		n, err := encodeDatagramBytes(buf, sessionID, packetID, uint8(i), uint8(fragCount), addr, payload[start:end])
 		if err != nil {
 			return err
 		}
-		// quic-go SendDatagram 可能异步排队，传独立切片避免覆盖。
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
-		if err := send(pkt); err != nil {
+		// quic-go Conn.SendDatagram 同步拷贝 p 后返回，可直接复用同一缓冲发送后续分片。
+		if err := send(buf[:n]); err != nil {
 			return err
 		}
 	}

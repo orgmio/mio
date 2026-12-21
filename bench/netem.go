@@ -37,9 +37,11 @@ type UDPNetem struct {
 	closed   atomic.Bool
 	wg       sync.WaitGroup
 
-	Forwarded      atomic.Uint64
-	Dropped        atomic.Uint64
-	PeakQueueNs    atomic.Int64
+	Forwarded     atomic.Uint64
+	Dropped       atomic.Uint64
+	RandomDropped atomic.Uint64
+	QueueDropped  atomic.Uint64
+	PeakQueueNs   atomic.Int64
 }
 
 type netemPacket struct {
@@ -80,8 +82,8 @@ func NewUDPNetem(targetAddr string, cfg NetemConfig) (*UDPNetem, error) {
 		rateBps:    cfg.RateBps,
 		lossRate:   cfg.LossRate,
 		rng:        rand.New(rand.NewChaCha8(seed)),
-		c2sQueue:   make(chan netemPacket, 2048),
-		s2cQueue:   make(chan netemPacket, 2048),
+		c2sQueue:   make(chan netemPacket, 8192),
+		s2cQueue:   make(chan netemPacket, 8192),
 	}
 
 	n.wg.Go(func() { n.readLoop(cConn, true) })
@@ -129,13 +131,16 @@ func (n *UDPNetem) Close() error {
 	}
 	_ = n.clientSide.Close()
 	_ = n.serverSide.Close()
-	close(n.c2sQueue)
-	close(n.s2cQueue)
 	n.wg.Wait()
 	return nil
 }
 
 func (n *UDPNetem) readLoop(conn *net.UDPConn, fromClient bool) {
+	q := n.c2sQueue
+	if !fromClient {
+		q = n.s2cQueue
+	}
+	defer close(q)
 	buf := make([]byte, 65535)
 	var nextSerial time.Time
 	for {
@@ -162,6 +167,9 @@ func (n *UDPNetem) readLoop(conn *net.UDPConn, fromClient bool) {
 
 		if drop || !dst.IsValid() {
 			n.Dropped.Add(1)
+			if drop {
+				n.RandomDropped.Add(1)
+			}
 			continue
 		}
 
@@ -190,18 +198,15 @@ func (n *UDPNetem) readLoop(conn *net.UDPConn, fromClient bool) {
 			deliver: nextSerial.Add(halfRTT),
 			to:      dst,
 		}
-		q := n.c2sQueue
-		if !fromClient {
-			q = n.s2cQueue
-		}
 		if n.closed.Load() {
 			return
 		}
 		select {
 		case q <- pkt:
 		default:
-			// 队列溢出按队尾丢弃（模拟路由器浅/深缓冲满溢）。
+			// 队列溢出按队尾丢弃（模拟路由器缓冲满溢）。
 			n.Dropped.Add(1)
+			n.QueueDropped.Add(1)
 		}
 	}
 }

@@ -23,6 +23,8 @@ const (
 	maxRawChunk = 16384
 	// maxRecordSeq 为单密钥最大记录序号（2^32 - 1），超限前应轮换连接。
 	maxRecordSeq uint64 = (1 << 32) - 1
+	// defaultRotateSeq 在硬上限前预留 65536 帧余量触发平滑轮换，确保在途流无中断完成。
+	defaultRotateSeq uint64 = maxRecordSeq - 65536
 )
 
 // ErrSeqExhausted 表示当前单层 AEAD 会话记录序号即将超限，应轮换新连接。
@@ -48,15 +50,18 @@ type TunnelConn struct {
 	rxEOF    bool
 	verified bool
 
-	txMu      sync.Mutex
-	txSeq     uint64
-	txNonce   [12]byte
-	txBuf     *recordBuf
-	pad       *PaddingScheme
-	padRNG    padRNG
-	pktCount  uint32
-	padStop   bool
+	txMu     sync.Mutex
+	txSeq    uint64
+	txNonce  [12]byte
+	txBuf    *recordBuf
+	pad      *PaddingScheme
+	padRNG   padRNG
+	pktCount uint32
+	padStop  bool
+	preface  []byte
 
+	rotateAt  atomic.Uint64
+	needRot   atomic.Bool
 	exhausted atomic.Bool
 	closed    atomic.Bool
 }
@@ -93,10 +98,24 @@ func newTunnelConn(raw net.Conn, reader *bufio.Reader, rx, tx trafficKey, pad *P
 		pad:     pad,
 		padStop: pad == nil || pad.stop == 0,
 	}
+	tc.rotateAt.Store(defaultRotateSeq)
 	if !tc.padStop {
 		tc.padRNG = newPadRNG()
 	}
 	return tc
+}
+
+// SetRotateAt 设置提前平滑轮换的序号阈值（用于测试或调优）。
+func (t *TunnelConn) SetRotateAt(seq uint64) {
+	if seq > maxRecordSeq {
+		seq = maxRecordSeq
+	}
+	t.rotateAt.Store(seq)
+}
+
+// NeedRotate 返回连接是否已达到平滑轮换阈值（应停止分配新流，等待在途流完成后关闭）。
+func (t *TunnelConn) NeedRotate() bool {
+	return t.needRot.Load() || t.exhausted.Load()
 }
 
 // Exhausted 返回发送或接收序号是否已达到轮换阈值。
@@ -194,6 +213,9 @@ func (t *TunnelConn) readRecordLocked() error {
 	}
 	t.rxSeq++
 	t.verified = true
+	if t.rxSeq >= t.rotateAt.Load() {
+		t.needRot.Store(true)
+	}
 	if t.rxSeq >= maxRecordSeq {
 		t.exhausted.Store(true)
 	}
@@ -228,6 +250,8 @@ func (t *TunnelConn) readRecordLocked() error {
 	return nil
 }
 
+const h2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
 func (t *TunnelConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -238,66 +262,85 @@ func (t *TunnelConn) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 
-	written := 0
-	if !t.padStop {
-		n, err := t.writeShapedLocked(p)
-		written += n
-		if err != nil {
-			return written, err
+	origLen := len(p)
+	data := p
+	if !t.padStop && t.pktCount == 0 {
+		// 标准库可能将序言、SETTINGS 与 WINDOW_UPDATE 放在同一次写入中。
+		if t.preface == nil && initialH2Control(p) {
+			t.preface = append([]byte(nil), p...)
+			return origLen, nil
 		}
-		p = p[n:]
+		if t.preface != nil {
+			data = append(t.preface, p...)
+			t.preface = nil
+		}
 	}
 
-	for len(p) > 0 {
-		chunk := min(len(p), maxRawChunk)
-		if err := t.writeRawLocked(p[:chunk]); err != nil {
+	if !t.padStop {
+		// 整形窗口（0..stop-1）内全部通过 PADDED_DATA / PAD_ONLY 发送，绝不泄漏裸 RAW_DATA。
+		if err := t.writeShapedLocked(data); err != nil {
+			return 0, err
+		}
+		return origLen, nil
+	}
+
+	written := 0
+	for len(data) > 0 {
+		chunk := min(len(data), maxRawChunk)
+		if err := t.writeRawLocked(data[:chunk]); err != nil {
 			return written, err
 		}
 		written += chunk
-		p = p[chunk:]
+		data = data[chunk:]
 	}
-	return written, nil
+	return origLen, nil
 }
 
-func (t *TunnelConn) writeShapedLocked(p []byte) (int, error) {
+func (t *TunnelConn) writeShapedLocked(p []byte) error {
 	pkt := t.pktCount
 	t.pktCount++
 	if t.pktCount >= t.pad.stop {
 		t.padStop = true
 	}
 	segs, ok := t.pad.rules[pkt]
-	if !ok {
-		return 0, nil
-	}
 
-	written := 0
 	rem := p
-	for _, seg := range segs {
-		if seg.checkMark {
-			if len(rem) == 0 {
-				break
-			}
-			continue
-		}
-		target := t.padRNG.intRange(seg.min, seg.max)
-		if len(rem) > 0 {
-			take := min(len(rem), target)
-			if take == 0 && target == 0 {
+	if ok {
+		for _, seg := range segs {
+			if seg.checkMark {
+				if len(rem) == 0 {
+					break
+				}
 				continue
 			}
-			padLen := max(0, target-take)
-			if err := t.writePaddedLocked(rem[:take], padLen); err != nil {
-				return written, err
-			}
-			rem = rem[take:]
-			written += take
-		} else if target > 0 {
-			if err := t.writePadOnlyLocked(target); err != nil {
-				return written, err
+			target := t.padRNG.intRange(seg.min, seg.max)
+			if len(rem) > 0 {
+				take := min(len(rem), target)
+				if take == 0 && target == 0 {
+					continue
+				}
+				padLen := max(0, target-take)
+				if err := t.writePaddedLocked(rem[:take], padLen); err != nil {
+					return err
+				}
+				rem = rem[take:]
+			} else if target > 0 {
+				if err := t.writePadOnlyLocked(target); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return written, nil
+	// 规则未消费完的余量在整形窗口内继续使用 PADDED_DATA + 随机微填充，避免提前出现 RAW_DATA。
+	for len(rem) > 0 {
+		chunk := min(len(rem), maxPaddingPayload-64)
+		padLen := t.padRNG.intRange(0, 64)
+		if err := t.writePaddedLocked(rem[:chunk], padLen); err != nil {
+			return err
+		}
+		rem = rem[chunk:]
+	}
+	return nil
 }
 
 func (t *TunnelConn) writeRawLocked(data []byte) error {
@@ -349,6 +392,9 @@ func (t *TunnelConn) sealAndWriteLocked(plainLen int) error {
 	nonceFor(&t.txNonce, &t.tx.iv, t.txSeq)
 	t.tx.aead.Seal(buf[headerLen:headerLen], t.txNonce[:], buf[headerLen:headerLen+plainLen], buf[:headerLen])
 	t.txSeq++
+	if t.txSeq >= t.rotateAt.Load() {
+		t.needRot.Store(true)
+	}
 	if t.txSeq >= maxRecordSeq {
 		t.exhausted.Store(true)
 	}
@@ -403,4 +449,21 @@ func nonceFor(dst, iv *[12]byte, seq uint64) {
 	for i := range 8 {
 		dst[4+i] ^= s[i]
 	}
+}
+
+func initialH2Control(p []byte) bool {
+	if len(p) < len(h2ClientPreface) || len(p) > 4096 || string(p[:len(h2ClientPreface)]) != h2ClientPreface {
+		return false
+	}
+	for p = p[len(h2ClientPreface):]; len(p) > 0; {
+		if len(p) < 9 || (p[3] != 4 && p[3] != 8) {
+			return false
+		}
+		n := int(binary.BigEndian.Uint32(p[:4])>>8) + 9
+		if n > len(p) {
+			return false
+		}
+		p = p[n:]
+	}
+	return true
 }

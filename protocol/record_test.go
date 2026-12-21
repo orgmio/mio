@@ -249,3 +249,80 @@ func BenchmarkTunnelRecord(b *testing.B) {
 		})
 	}
 }
+
+func TestPaddingNoRawLeakBeforeStopAndPrefaceCoalesce(t *testing.T) {
+	scheme, err := ParsePadding(
+		"stop=2",
+		"0=100-100",
+		"1=200-200",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	var iv [12]byte
+	_, _ = rand.Read(key[:])
+	_, _ = rand.Read(iv[:])
+	aead, _ := NewAEAD(AES256GCM, key[:])
+
+	var wire bytes.Buffer
+	cRaw, sRaw := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(&wire, sRaw)
+	}()
+
+	c := newTunnelConn(cRaw, nil, trafficKey{aead: aead, iv: iv}, trafficKey{aead: aead, iv: iv}, scheme)
+
+	// 1. 写入 24 字节 H2 序言：应先缓存并与下一次写入合并，不立即消耗 pkt 0。
+	if _, err := c.Write([]byte(h2ClientPreface)); err != nil {
+		t.Fatal(err)
+	}
+	// 2. 紧接着写入 300 字节（超 100 字节规则长度）：余量在整形窗口内也必须走 PADDED_DATA 而非 RAW_DATA。
+	if _, err := c.Write(make([]byte, 300)); err != nil {
+		t.Fatal(err)
+	}
+	// 3. 第 1 次（pkt 1）写入 50 字节 -> PADDED_DATA，随后到达 stop=2。
+	if _, err := c.Write(make([]byte, 50)); err != nil {
+		t.Fatal(err)
+	}
+	// 4. 第 2 次（>= stop）写入 64 字节 -> 应为 RAW_DATA。
+	if _, err := c.Write(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	<-done
+
+	// 逐条解密原始记录，检查帧类型序列。
+	raw := wire.Bytes()
+	var frameTypes []byte
+	var seq uint64
+	for len(raw) >= headerLen {
+		n := int(binary.BigEndian.Uint16(raw[3:headerLen]))
+		var nonce [12]byte
+		nonceFor(&nonce, &iv, seq)
+		plain, err := aead.Open(nil, nonce[:], raw[headerLen:headerLen+n], raw[:headerLen])
+		if err != nil {
+			t.Fatalf("decrypt seq %d: %v", seq, err)
+		}
+		frameTypes = append(frameTypes, plain[0])
+		raw = raw[headerLen+n:]
+		seq++
+	}
+	// 预期：pkt0 产生 2 条 PADDED_DATA（合并后 324B = 100B + 224B），pkt1 产生 1 条 PADDED_DATA，pkt2 产生 1 条 RAW_DATA，最后 1 条 CLOSE。
+	if len(frameTypes) != 5 {
+		t.Fatalf("frame types = %v, want 5 frames [1,1,1,2,4]", frameTypes)
+	}
+	if frameTypes[0] != framePaddedData || frameTypes[1] != framePaddedData || frameTypes[2] != framePaddedData || frameTypes[3] != frameRawData || frameTypes[4] != frameClose {
+		t.Fatalf("unexpected frame types = %v, want [1,1,1,2,4]", frameTypes)
+	}
+}
+
+func TestInitialH2Control(t *testing.T) {
+	p := append([]byte(h2ClientPreface), 0, 0, 0, 4, 0, 0, 0, 0, 0)
+	p = append(p, 0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 1, 0, 0)
+	if !initialH2Control(p) || initialH2Control(p[:len(p)-1]) || initialH2Control(append(p, 0, 0, 0, 1, 4, 0, 0, 0, 1)) {
+		t.Fatal("首包控制帧判定错误")
+	}
+}

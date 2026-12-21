@@ -7,10 +7,11 @@ import (
 	"github.com/apernet/quic-go/monotime"
 )
 
+const invalidPacketNumber congestion.PacketNumber = -1
+
 const (
-	invalidPacketNumber  congestion.PacketNumber = -1
-	initialQueueCapacity                         = 128
-	maxQueueSpan                                 = 65536
+	initialQueueCapacity = 128
+	maxQueueSpan         = 65536
 )
 
 type sentPacketState struct {

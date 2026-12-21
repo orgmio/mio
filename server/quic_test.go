@@ -6,11 +6,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -78,6 +82,15 @@ func TestQUICWireAndDatagramFragmentation(t *testing.T) {
 }
 
 func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
+	// 只在子进程信任回环站点，保留真实证书验证。
+	if os.Getenv("MIO_QUIC_TEST_ROOTS") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestQUICEndToEndAuthProxyAndFallback$", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), "MIO_QUIC_TEST_ROOTS=1", "GODEBUG="+os.Getenv("GODEBUG")+",x509usefallbackroots=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("回落测试失败 %v\n%s", err, out)
+		}
+		return
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +104,9 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 		_, _ = w.Write([]byte("camo-site"))
 	}))
 	defer camo.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(camo.Certificate())
+	x509.SetFallbackRoots(roots)
 
 	// 本地 TCP / UDP 回声目标
 	tcpEchoLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -127,7 +143,7 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 		}
 	}()
 
-	tlsConf, err := protocol.QUICServerTLS(privStr, "example.com")
+	tlsConf, err := protocol.QUICServerTLS(privStr, "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,20 +157,20 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		_ = server.ServeQUIC(ctx, ln, "example.com", camo.Listener.Addr().String(), nil)
+		_ = server.ServeQUIC(ctx, ln, "127.0.0.1", camo.Listener.Addr().String(), nil)
 	}()
 
 	// 1. 错误公钥必须被 TLS 校验拒绝
 	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	wrongPubStr := base64.RawURLEncoding.EncodeToString(otherPub)
 	dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
-	if _, err := protocol.DialQUIC(dialCtx, ln.Addr().String(), "example.com", wrongPubStr, 0); err == nil {
+	if _, err := protocol.DialQUIC(dialCtx, ln.Addr().String(), "127.0.0.1", wrongPubStr, 0); err == nil {
 		t.Fatal("expected mismatched public key to fail QUIC handshake")
 	}
 	dialCancel()
 
 	// 2. 正确公钥认证通过，测试 TCP 原生双向流与超 MTU UDP Datagram 分片转发
-	sess, err := protocol.DialQUIC(ctx, ln.Addr().String(), "example.com", pubStr, 0)
+	sess, err := protocol.DialQUIC(ctx, ln.Addr().String(), "127.0.0.1", pubStr, 0)
 	if err != nil {
 		t.Fatalf("DialQUIC: %v", err)
 	}
@@ -206,7 +222,7 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 
 	// 3. 普通 HTTP/3 GET 请求（非 /auth）应走伪装回落而非返回 233
 	rawConn, err := quic.DialAddr(ctx, ln.Addr().String(), &tls.Config{
-		ServerName:         "example.com",
+		ServerName:         "127.0.0.1",
 		NextProtos:         []string{"h3"},
 		InsecureSkipVerify: true,
 	}, protocol.DefaultQUICConfig())
@@ -216,14 +232,15 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 	defer rawConn.CloseWithError(0, "")
 
 	h3cc := (&http3.Transport{EnableDatagrams: false}).NewClientConn(rawConn)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com/", nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://127.0.0.1/", nil)
 	resp, err := h3cc.RoundTrip(req)
 	if err != nil {
 		t.Fatalf("fallback GET failed: %v", err)
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode == protocol.AuthStatus {
-		t.Fatalf("ordinary HTTP/3 GET must not return auth status %d", protocol.AuthStatus)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusTeapot || string(body) != "camo-site" {
+		t.Fatalf("回落响应错误 status=%d body=%q err=%v", resp.StatusCode, body, err)
 	}
 }
 
@@ -249,5 +266,44 @@ func BenchmarkQUICDatagramCodec(b *testing.B) {
 		if _, err := protocol.DecodeDatagram(dst[:n]); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func BenchmarkQUICDatagramZeroAlloc(b *testing.B) {
+	payload := make([]byte, 1000)
+	addr := []byte("127.0.0.1:5353")
+	var last []byte
+	send := func(p []byte) error {
+		last = p
+		return nil
+	}
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := protocol.SendFragmentedDatagramBytes(send, 1, uint16(i), addr, payload, 1200); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := protocol.DecodeDatagramRaw(last); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestQUICListenerFailure(t *testing.T) {
+	conf, err := protocol.QUICServerTLS(base64.RawURLEncoding.EncodeToString(make([]byte, 32)), "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", conf, protocol.DefaultQUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = server.ServeQUIC(t.Context(), ln, "localhost", "localhost:443", nil)
+	if err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("监听失败被覆盖 %v", err)
 	}
 }

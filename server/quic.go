@@ -72,12 +72,16 @@ func ServeQUIC(ctx context.Context, ln *quic.Listener, dest, destAddr string, di
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
 			cancel()
 			wg.Wait()
-			if ctx.Err() != nil {
-				return errors.Join(ctx.Err(), <-closed)
+			closeErr := <-closed
+			if errors.Is(closeErr, net.ErrClosed) {
+				return err
 			}
-			return err
+			return errors.Join(err, closeErr)
 		}
 		wg.Go(func() {
 			serveQUICConn(ctx, conn, dest, fallback, dialer)
@@ -179,6 +183,9 @@ func isQUICAuthRequest(r *http.Request, dest string) bool {
 	if r.Method != http.MethodPost || r.URL.Path != protocol.AuthPath {
 		return false
 	}
+	if _, err := strconv.ParseUint(r.Header.Get(protocol.HeaderCCRX), 10, 64); err != nil || r.Header.Get(protocol.HeaderPadding) == "" {
+		return false
+	}
 	if dest == "" {
 		return true
 	}
@@ -261,26 +268,54 @@ func serveQUICDatagrams(ctx context.Context, conn *quic.Conn, dialer protocol.Pr
 		if err != nil {
 			return
 		}
-		d, err := protocol.DecodeDatagram(raw)
+		dr, err := protocol.DecodeDatagramRaw(raw)
 		if err != nil {
 			continue
 		}
-		addr, payload, complete := defragger.Feed(d)
-		if !complete {
-			continue
+		var ap netip.AddrPort
+		var payload []byte
+		if dr.FragCount == 1 {
+			if parsed, perr := netip.ParseAddrPort(string(dr.Addr)); perr == nil {
+				ap = parsed
+			} else if resolved, rerr := net.ResolveUDPAddr("udp", string(dr.Addr)); rerr == nil {
+				ap = resolved.AddrPort()
+			} else {
+				continue
+			}
+			payload = dr.Payload
+		} else {
+			addr, full, complete := defragger.Feed(protocol.QUICDatagram{
+				SessionID: dr.SessionID,
+				PacketID:  dr.PacketID,
+				FragID:    dr.FragID,
+				FragCount: dr.FragCount,
+				Addr:      string(dr.Addr),
+				Payload:   dr.Payload,
+			})
+			if !complete {
+				continue
+			}
+			if parsed, perr := netip.ParseAddrPort(addr); perr == nil {
+				ap = parsed
+			} else if resolved, rerr := net.ResolveUDPAddr("udp", addr); rerr == nil {
+				ap = resolved.AddrPort()
+			} else {
+				continue
+			}
+			payload = full
 		}
 
 		mu.Lock()
-		sess := sessions[d.SessionID]
+		sess := sessions[dr.SessionID]
 		if sess == nil {
 			sock, err := dialer.ListenUDP(ctx)
 			if err != nil {
 				mu.Unlock()
 				continue
 			}
-			sess = &quicUDPSession{id: d.SessionID, socket: sock}
+			sess = &quicUDPSession{id: dr.SessionID, socket: sock}
 			sess.lastActive.Store(time.Now().UnixNano())
-			sessions[d.SessionID] = sess
+			sessions[dr.SessionID] = sess
 			wg.Go(func() {
 				defer func() {
 					mu.Lock()
@@ -291,6 +326,7 @@ func serveQUICDatagrams(ctx context.Context, conn *quic.Conn, dialer protocol.Pr
 					sess.close()
 				}()
 				buf := make([]byte, 65535)
+				var addrBuf [64]byte
 				for {
 					_ = sess.socket.SetReadDeadline(time.Now().Add(quicUDPIdle))
 					n, src, err := sess.socket.ReadFromUDPAddrPort(buf)
@@ -305,21 +341,14 @@ func serveQUICDatagrams(ctx context.Context, conn *quic.Conn, dialer protocol.Pr
 					}
 					sess.lastActive.Store(time.Now().UnixNano())
 					pid := uint16(packetID.Add(1))
-					_ = protocol.SendFragmentedDatagram(conn.SendDatagram, sess.id, pid, src.String(), buf[:n], quicMaxDatagram)
+					addrSlice := src.AppendTo(addrBuf[:0])
+					_ = protocol.SendFragmentedDatagramBytes(conn.SendDatagram, sess.id, pid, addrSlice, buf[:n], quicMaxDatagram)
 				}
 			})
 		}
 		mu.Unlock()
 
 		sess.lastActive.Store(time.Now().UnixNano())
-		var ap netip.AddrPort
-		if parsed, err := netip.ParseAddrPort(addr); err == nil {
-			ap = parsed
-		} else if resolved, err := net.ResolveUDPAddr("udp", addr); err == nil {
-			ap = resolved.AddrPort()
-		} else {
-			continue
-		}
 		_, _ = sess.socket.WriteToUDPAddrPort(payload, ap)
 	}
 }

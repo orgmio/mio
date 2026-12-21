@@ -46,17 +46,20 @@ type H2Pool struct {
 	streamTimeout time.Duration
 	tr            *http2.Transport
 
-	mu     sync.Mutex
-	slots  []*h2Slot
-	closed atomic.Bool
+	mu      sync.Mutex
+	slots   []*h2Slot
+	dialing []chan struct{}
+	closed  atomic.Bool
 }
 
 type h2Slot struct {
-	tunnel   *TunnelConn
-	cc       *http2.ClientConn
-	active   atomic.Int32
-	lastUsed atomic.Int64
-	dead     atomic.Bool
+	tunnel    *TunnelConn
+	cc        *http2.ClientConn
+	active    atomic.Int32
+	lastUsed  atomic.Int64
+	dead      atomic.Bool
+	retired   atomic.Bool
+	closeOnce sync.Once
 }
 
 // NewH2Pool 创建并发 HTTP/2 连接池。size <= 0 时默认使用 4 条连接。
@@ -75,7 +78,8 @@ func NewH2Pool(dial func(context.Context) (*TunnelConn, error), dest string, siz
 			ReadIdleTimeout:            45 * time.Second,
 			PingTimeout:                10 * time.Second,
 		},
-		slots: make([]*h2Slot, size),
+		slots:   make([]*h2Slot, size),
+		dialing: make([]chan struct{}, size),
 	}
 }
 
@@ -87,115 +91,135 @@ func (p *H2Pool) SetStreamTimeout(d time.Duration) {
 }
 
 func (s *h2Slot) healthy() bool {
-	return s != nil && !s.dead.Load() && !s.tunnel.Exhausted() && s.cc.CanTakeNewRequest()
+	return s != nil && !s.dead.Load() && !s.retired.Load() && !s.tunnel.NeedRotate() && s.cc.CanTakeNewRequest()
+}
+
+func (s *h2Slot) release() {
+	if s.active.Add(-1) == 0 && (s.retired.Load() || s.dead.Load()) {
+		go s.close()
+	}
+}
+
+func (s *h2Slot) retire(forceClose bool) {
+	if s == nil {
+		return
+	}
+	s.retired.Store(true)
+	if forceClose || s.active.Load() == 0 {
+		go s.close()
+	}
 }
 
 func (s *h2Slot) close() {
 	if s == nil {
 		return
 	}
-	s.dead.Store(true)
-	_ = s.cc.Close()
-	_ = s.tunnel.Close()
+	s.closeOnce.Do(func() {
+		s.dead.Store(true)
+		_ = s.cc.Close()
+		_ = s.tunnel.Close()
+	})
 }
 
 func (p *H2Pool) acquire(ctx context.Context) (*h2Slot, error) {
-	if p.closed.Load() {
-		return nil, net.ErrClosed
-	}
-
-	// 快速路径：无死槽时直接找最少活跃流（同活跃数优先最新复用）。
-	p.mu.Lock()
-	var best *h2Slot
-	emptyIdx := -1
-	for i, s := range p.slots {
-		if s == nil {
-			if emptyIdx < 0 {
-				emptyIdx = i
-			}
-			continue
-		}
-		if !s.healthy() {
-			// 已失效或序号耗尽的连接在无活跃流时淘汰，否则标记替换槽位。
-			if s.active.Load() == 0 {
-				go s.close()
-			}
-			p.slots[i] = nil
-			if emptyIdx < 0 {
-				emptyIdx = i
-			}
-			continue
-		}
-		if best == nil {
-			best = s
-			continue
-		}
-		sa, ba := s.active.Load(), best.active.Load()
-		if sa < ba || (sa == ba && s.lastUsed.Load() > best.lastUsed.Load()) {
-			best = s
-		}
-	}
-
-	// 还有空闲槽位且当前最优连接已有并发流（或尚无任何连接），扩建新连接直到满 4 条。
-	if emptyIdx >= 0 && (best == nil || best.active.Load() > 0) {
-		p.mu.Unlock()
-		fresh, err := p.openSlot(ctx)
-		if err != nil {
-			if best != nil && best.healthy() {
-				best.active.Add(1)
-				best.lastUsed.Store(time.Now().UnixNano())
-				return best, nil
-			}
-			return nil, err
-		}
-		p.mu.Lock()
+	for {
 		if p.closed.Load() {
-			p.mu.Unlock()
-			fresh.close()
 			return nil, net.ErrClosed
 		}
-		placed := false
-		for i, s := range p.slots {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		p.mu.Lock()
+		var best *h2Slot
+		emptyIdx := -1
+		var waitCh chan struct{}
+
+		for i := range p.size {
+			s := p.slots[i]
 			if s == nil {
-				p.slots[i] = fresh
-				placed = true
-				break
+				if p.dialing[i] == nil {
+					if emptyIdx < 0 {
+						emptyIdx = i
+					}
+				} else if waitCh == nil {
+					waitCh = p.dialing[i]
+				}
+				continue
+			}
+			if !s.healthy() {
+				// 达到轮换阈值但未死连接时仅退役不中断在途流；彻底失效时强制关闭。
+				force := s.dead.Load() || !s.cc.CanTakeNewRequest()
+				p.slots[i] = nil
+				s.retire(force)
+				if p.dialing[i] == nil && emptyIdx < 0 {
+					emptyIdx = i
+				}
+				continue
+			}
+			if best == nil {
+				best = s
+				continue
+			}
+			sa, ba := s.active.Load(), best.active.Load()
+			if sa < ba || (sa == ba && s.lastUsed.Load() > best.lastUsed.Load()) {
+				best = s
 			}
 		}
-		if !placed {
-			// 槽位已被并发协程填满，淘汰最老的空闲连接。
-			victim := -1
-			var oldest int64 = 1<<63 - 1
-			for i, s := range p.slots {
-				if s.active.Load() == 0 && s.lastUsed.Load() < oldest {
-					oldest = s.lastUsed.Load()
-					victim = i
+
+		// 有空闲槽位（且当前最优槽位已有负载或尚无任何连接）时，按槽位占位去重，最多并发建连 size 条。
+		if emptyIdx >= 0 && (best == nil || best.active.Load() > 0) {
+			ch := make(chan struct{})
+			p.dialing[emptyIdx] = ch
+			p.mu.Unlock()
+
+			fresh, err := p.openSlot(ctx)
+
+			p.mu.Lock()
+			p.dialing[emptyIdx] = nil
+			close(ch)
+			if err != nil {
+				// 建连失败且已有健康槽位时退回复用，否则返回错误。
+				if best != nil && best.healthy() {
+					best.active.Add(1)
+					best.lastUsed.Store(time.Now().UnixNano())
+					p.mu.Unlock()
+					return best, nil
 				}
+				p.mu.Unlock()
+				return nil, err
 			}
-			if victim >= 0 {
-				old := p.slots[victim]
-				p.slots[victim] = fresh
-				go old.close()
-			} else {
+			if p.closed.Load() {
 				p.mu.Unlock()
 				fresh.close()
-				return p.acquire(ctx)
+				return nil, net.ErrClosed
+			}
+			p.slots[emptyIdx] = fresh
+			fresh.active.Add(1)
+			fresh.lastUsed.Store(time.Now().UnixNano())
+			p.mu.Unlock()
+			return fresh, nil
+		}
+
+		if best != nil {
+			best.active.Add(1)
+			best.lastUsed.Store(time.Now().UnixNano())
+			p.mu.Unlock()
+			return best, nil
+		}
+		p.mu.Unlock()
+
+		// 所有槽位都正在建连中：等待最早完成的建连槽位，避免重复建连。
+		if waitCh != nil {
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		}
-		fresh.active.Add(1)
-		fresh.lastUsed.Store(time.Now().UnixNano())
-		p.mu.Unlock()
-		return fresh, nil
+		return nil, errors.New("no healthy HTTP/2 tunnel slot available")
 	}
-
-	if best != nil {
-		best.active.Add(1)
-		best.lastUsed.Store(time.Now().UnixNano())
-		p.mu.Unlock()
-		return best, nil
-	}
-	p.mu.Unlock()
-	return nil, errors.New("no healthy HTTP/2 tunnel slot available")
 }
 
 func (p *H2Pool) openSlot(ctx context.Context) (*h2Slot, error) {
@@ -218,7 +242,7 @@ func (p *H2Pool) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 		return nil, err
 	}
 
-	pr, pw := io.Pipe()
+	pr, pw := net.Pipe()
 	reqCtx, cancel := context.WithCancel(context.Background())
 	req := (&http.Request{
 		Method: http.MethodConnect,
@@ -228,12 +252,12 @@ func (p *H2Pool) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 		Body:   pr,
 	}).WithContext(reqCtx)
 
-	resp, err := p.roundTripWithTimeout(ctx, slot, req)
+	resp, err := p.roundTripWithTimeout(ctx, cancel, slot, req)
 	if err != nil {
 		cancel()
 		_ = pw.Close()
 		_ = pr.Close()
-		slot.active.Add(-1)
+		slot.release()
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -241,17 +265,20 @@ func (p *H2Pool) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 		cancel()
 		_ = pw.Close()
 		_ = pr.Close()
-		slot.active.Add(-1)
+		slot.release()
 		return nil, fmt.Errorf("HTTP/2 CONNECT failed: status %d", resp.StatusCode)
 	}
-	return &h2StreamConn{
-		r:      resp.Body,
+	c := &h2StreamConn{
+		body:   resp.Body,
 		w:      pw,
 		cancel: cancel,
 		local:  slot.tunnel.LocalAddr(),
 		remote: slot.tunnel.RemoteAddr(),
-		onDone: func() { slot.active.Add(-1) },
-	}, nil
+		onDone: slot.release,
+	}
+	c.ready.L = &c.mu
+	go c.receive(c.body)
+	return c, nil
 }
 
 // OpenUDP 通过 HTTP/2 POST /mio-udp 建立 UDP 关联流。
@@ -276,12 +303,12 @@ func (p *H2Pool) OpenUDP(ctx context.Context) (*H2UDP, error) {
 		ContentLength: -1,
 	}).WithContext(reqCtx)
 
-	resp, err := p.roundTripWithTimeout(ctx, slot, req)
+	resp, err := p.roundTripWithTimeout(ctx, cancel, slot, req)
 	if err != nil {
 		cancel()
 		_ = pw.Close()
 		_ = pr.Close()
-		slot.active.Add(-1)
+		slot.release()
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -289,25 +316,32 @@ func (p *H2Pool) OpenUDP(ctx context.Context) (*H2UDP, error) {
 		cancel()
 		_ = pw.Close()
 		_ = pr.Close()
-		slot.active.Add(-1)
+		slot.release()
 		return nil, fmt.Errorf("HTTP/2 UDP open failed: status %d", resp.StatusCode)
 	}
 	return &H2UDP{
 		r:      resp.Body,
 		w:      pw,
 		cancel: cancel,
-		onDone: func() { slot.active.Add(-1) },
+		onDone: slot.release,
 	}, nil
 }
 
-func (p *H2Pool) roundTripWithTimeout(ctx context.Context, slot *h2Slot, req *http.Request) (*http.Response, error) {
+func (p *H2Pool) roundTripWithTimeout(ctx context.Context, reqCancel context.CancelFunc, slot *h2Slot, req *http.Request) (*http.Response, error) {
 	type rtRes struct {
 		resp *http.Response
 		err  error
 	}
 	ch := make(chan rtRes, 1)
+	var abandoned atomic.Bool
 	go func() {
 		resp, err := slot.cc.RoundTrip(req)
+		if abandoned.Load() {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return
+		}
 		ch <- rtRes{resp: resp, err: err}
 	}()
 
@@ -317,14 +351,25 @@ func (p *H2Pool) roundTripWithTimeout(ctx context.Context, slot *h2Slot, req *ht
 	case res := <-ch:
 		if res.err != nil && !slot.cc.CanTakeNewRequest() {
 			slot.dead.Store(true)
+			slot.retire(true)
 		}
 		return res.resp, res.err
 	case <-timer.C:
-		// 建流超时说明该 TCP 连接可能假死，立即标记失效防止阻塞后续流。
-		slot.dead.Store(true)
-		go slot.close()
+		abandoned.Store(true)
+		reqCancel()
+		// 通过 HTTP/2 PING 区分“单个慢目标超时”与“隧道连接假死”，避免误杀同连接上的健康流。
+		pingTimeout := min(time.Second, p.streamTimeout)
+		pingCtx, pingCancel := context.WithTimeout(context.Background(), pingTimeout)
+		pingErr := slot.cc.Ping(pingCtx)
+		pingCancel()
+		if pingErr != nil || !slot.cc.CanTakeNewRequest() {
+			slot.dead.Store(true)
+			slot.retire(true)
+		}
 		return nil, context.DeadlineExceeded
 	case <-ctx.Done():
+		abandoned.Store(true)
+		reqCancel()
 		return nil, ctx.Err()
 	}
 }
@@ -347,8 +392,9 @@ func (p *H2Pool) Close() error {
 }
 
 type h2StreamConn struct {
-	r      io.ReadCloser
-	w      *io.PipeWriter
+	h2Reader
+	w      net.Conn
+	body   io.ReadCloser
 	cancel context.CancelFunc
 	local  net.Addr
 	remote net.Addr
@@ -356,7 +402,6 @@ type h2StreamConn struct {
 	once   sync.Once
 }
 
-func (c *h2StreamConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
 func (c *h2StreamConn) Write(p []byte) (int, error) { return c.w.Write(p) }
 func (c *h2StreamConn) CloseWrite() error           { return c.w.Close() }
 
@@ -364,7 +409,8 @@ func (c *h2StreamConn) Close() error {
 	var err error
 	c.once.Do(func() {
 		c.cancel()
-		err = errors.Join(c.w.Close(), c.r.Close())
+		c.h2Reader.close()
+		err = errors.Join(c.w.Close(), c.body.Close())
 		if c.onDone != nil {
 			c.onDone()
 		}
@@ -372,11 +418,12 @@ func (c *h2StreamConn) Close() error {
 	return err
 }
 
-func (c *h2StreamConn) LocalAddr() net.Addr                { return c.local }
-func (c *h2StreamConn) RemoteAddr() net.Addr               { return c.remote }
-func (c *h2StreamConn) SetDeadline(time.Time) error        { return nil }
-func (c *h2StreamConn) SetReadDeadline(time.Time) error    { return nil }
-func (c *h2StreamConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *h2StreamConn) LocalAddr() net.Addr  { return c.local }
+func (c *h2StreamConn) RemoteAddr() net.Addr { return c.remote }
+func (c *h2StreamConn) SetDeadline(d time.Time) error {
+	return errors.Join(c.SetReadDeadline(d), c.SetWriteDeadline(d))
+}
+func (c *h2StreamConn) SetWriteDeadline(d time.Time) error { return c.w.SetWriteDeadline(d) }
 
 // H2UDP 实现基于 HTTP/2 扩展流的 UDP 关联，兼容 client.Association 接口。
 type H2UDP struct {
@@ -506,7 +553,9 @@ func serveH2Connect(w http.ResponseWriter, r *http.Request, dialer ProxyDialer) 
 	bufPtr := copyPool.Get().(*[]byte)
 	_, _ = io.CopyBuffer(flushWriter{w: w, f: flusher}, target, *bufPtr)
 	copyPool.Put(bufPtr)
+	// 目标先结束时必须关闭 r.Body 解除上行读取阻塞，防止服务端与客户端互相等待死锁。
 	_ = target.Close()
+	_ = r.Body.Close()
 	<-done
 }
 
@@ -527,7 +576,6 @@ func serveH2UDP(w http.ResponseWriter, r *http.Request, dialer ProxyDialer) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// 按目标记录活跃时间，配合下行读循环按 60s 空闲自动退出。
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
 
@@ -535,6 +583,7 @@ func serveH2UDP(w http.ResponseWriter, r *http.Request, dialer ProxyDialer) {
 	downDone := make(chan struct{})
 	go func() {
 		defer close(downDone)
+		defer r.Body.Close()
 		rxBuf := udpBufPool.Get().(*[65536]byte)
 		defer udpBufPool.Put(rxBuf)
 		txBuf := udpBufPool.Get().(*[65536]byte)

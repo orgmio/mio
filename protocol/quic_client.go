@@ -98,6 +98,14 @@ func DialQUIC(ctx context.Context, addr, dest, publicKey string, rxBps uint64) (
 // Context 返回底层 QUIC 连接生命周期上下文。
 func (s *QUICSession) Context() context.Context { return s.conn.Context() }
 
+// Stats 返回 cubo 拥塞控制器实时统计的确认/丢包计数与 RTT（用于选路器链路质量监测）。
+func (s *QUICSession) Stats() cubo.Stats {
+	if s.sender == nil {
+		return cubo.Stats{}
+	}
+	return s.sender.Stats()
+}
+
 // Closed 返回底层 QUIC 会话是否已断开或关闭。
 func (s *QUICSession) Closed() bool {
 	return s.closed.Load() || s.conn.Context().Err() != nil
@@ -126,6 +134,8 @@ func (s *QUICSession) DialTCP(ctx context.Context, addr string) (net.Conn, error
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { str.CancelRead(0); str.CancelWrite(0) })
+	defer stop()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = str.SetDeadline(dl)
 	}
@@ -148,7 +158,14 @@ func (s *QUICSession) DialTCP(ctx context.Context, addr string) (net.Conn, error
 		}
 		return nil, errors.New(msg)
 	}
-	_ = str.SetDeadline(time.Time{})
+	if !stop() {
+		return nil, ctx.Err()
+	}
+	if err := str.SetDeadline(time.Time{}); err != nil {
+		str.CancelRead(0)
+		str.CancelWrite(0)
+		return nil, err
+	}
 	return &quicStreamConn{
 		Stream: str,
 		local:  s.conn.LocalAddr(),
@@ -181,6 +198,13 @@ func (s *QUICSession) OpenUDP(_ context.Context) (*QUICUDP, error) {
 	return u, nil
 }
 
+var quicRecvPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
+}
+
 func (s *QUICSession) recvDatagramLoop() {
 	ctx := s.conn.Context()
 	for {
@@ -189,37 +213,68 @@ func (s *QUICSession) recvDatagramLoop() {
 			s.Close()
 			return
 		}
-		d, err := DecodeDatagram(raw)
+		dr, err := DecodeDatagramRaw(raw)
 		if err != nil {
 			continue
 		}
-		addr, payload, complete := s.defragger.Feed(d)
-		if !complete {
-			continue
-		}
-		ap, err := netip.ParseAddrPort(addr)
-		if err != nil {
-			continue
+		var ap netip.AddrPort
+		var payload []byte
+		if dr.FragCount == 1 {
+			ap, err = netip.ParseAddrPort(string(dr.Addr))
+			if err != nil {
+				continue
+			}
+			payload = dr.Payload
+		} else {
+			addr, full, complete := s.defragger.Feed(QUICDatagram{
+				SessionID: dr.SessionID,
+				PacketID:  dr.PacketID,
+				FragID:    dr.FragID,
+				FragCount: dr.FragCount,
+				Addr:      string(dr.Addr),
+				Payload:   dr.Payload,
+			})
+			if !complete {
+				continue
+			}
+			ap, err = netip.ParseAddrPort(addr)
+			if err != nil {
+				continue
+			}
+			payload = full
 		}
 		s.udpMu.RLock()
-		u := s.udpSessions[d.SessionID]
-		s.udpMu.RUnlock()
+		u := s.udpSessions[dr.SessionID]
 		if u == nil {
+			s.udpMu.RUnlock()
 			continue
 		}
-		cp := make([]byte, len(payload))
-		copy(cp, payload)
-		select {
-		case u.ch <- udpPacket{src: ap, data: cp}:
-		default:
-			// 队列满时按 UDP 语义丢弃最旧或当前包，不阻塞其他会话接收。
+		var pkt udpPacket
+		pkt.src = ap
+		if len(payload) <= 2048 {
+			bp := quicRecvPool.Get().(*[]byte)
+			*bp = append((*bp)[:0], payload...)
+			pkt.pooled = bp
+			pkt.data = *bp
+		} else {
+			// 大包来自重组器独立分配的完整载荷。
+			pkt.data = payload
 		}
+		select {
+		case u.ch <- pkt:
+		default:
+			if pkt.pooled != nil {
+				quicRecvPool.Put(pkt.pooled)
+			}
+		}
+		s.udpMu.RUnlock()
 	}
 }
 
 type udpPacket struct {
-	src  netip.AddrPort
-	data []byte
+	src    netip.AddrPort
+	data   []byte
+	pooled *[]byte
 }
 
 // QUICUDP 实现基于 QUIC Datagram 的 UDP 关联，兼容 client.Association 接口。
@@ -248,6 +303,9 @@ func (u *QUICUDP) Receive(buf []byte) (int, netip.AddrPort, error) {
 	select {
 	case pkt := <-u.ch:
 		n := copy(buf, pkt.data)
+		if pkt.pooled != nil {
+			quicRecvPool.Put(pkt.pooled)
+		}
 		return n, pkt.src, nil
 	case <-u.done:
 		return 0, netip.AddrPort{}, net.ErrClosed
@@ -257,7 +315,19 @@ func (u *QUICUDP) Receive(buf []byte) (int, netip.AddrPort, error) {
 }
 
 func (u *QUICUDP) closeLocal() {
-	u.once.Do(func() { close(u.done) })
+	u.once.Do(func() {
+		close(u.done)
+		for {
+			select {
+			case pkt := <-u.ch:
+				if pkt.pooled != nil {
+					quicRecvPool.Put(pkt.pooled)
+				}
+			default:
+				return
+			}
+		}
+	})
 }
 
 func (u *QUICUDP) Close() error {

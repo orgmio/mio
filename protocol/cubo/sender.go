@@ -2,11 +2,21 @@ package cubo
 
 import (
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 )
+
+// Stats 提供无锁原子快照，供外层选路器实时观测 QUIC 丢包率与往返延迟。
+type Stats struct {
+	Acked  uint64
+	Lost   uint64
+	SRTT   time.Duration
+	MinRTT time.Duration
+}
 
 const (
 	minPacingBps       uint64 = 65536
@@ -31,7 +41,13 @@ type Sender struct {
 
 	epochBase       monotime.Time
 	maxDatagramSize congestion.ByteCount
-	maxPacingRate   uint64
+	maxPacingRate   atomic.Uint64
+
+	// 无锁统计快照，由 quic-go 主循环更新，外部健康监测只读。
+	ackedTotal atomic.Uint64
+	lostTotal  atomic.Uint64
+	srttNs     atomic.Int64
+	minRTTNs   atomic.Int64
 
 	cwnd           uint32
 	cwndClamp      uint32
@@ -68,18 +84,25 @@ func NewSender(initialMaxDatagramSize congestion.ByteCount) *Sender {
 	return s
 }
 
-// SetMaxPacingRate 设置外部协商的最大发送速率上限（字节/秒，0 表示不限）。
+// SetMaxPacingRate 设置外部协商的最大发送速率上限（字节/秒，0 表示不限）。可跨协程安全调用。
 func (s *Sender) SetMaxPacingRate(bytesPerSec uint64) {
-	s.maxPacingRate = bytesPerSec
-	if bytesPerSec > 0 && s.pacingRate > bytesPerSec {
-		s.pacingRate = bytesPerSec
+	s.maxPacingRate.Store(bytesPerSec)
+}
+
+// Stats 返回当前 QUIC 连接的累计确认/丢包数与 RTT 估计（跨协程无锁可读）。
+func (s *Sender) Stats() Stats {
+	return Stats{
+		Acked:  s.ackedTotal.Load(),
+		Lost:   s.lostTotal.Load(),
+		SRTT:   time.Duration(s.srttNs.Load()),
+		MinRTT: time.Duration(s.minRTTNs.Load()),
 	}
 }
 
 func (s *Sender) pacerRateBps() uint64 {
 	rate := max(s.pacingRate, minPacingBps)
-	if s.maxPacingRate > 0 && rate > s.maxPacingRate {
-		return max(s.maxPacingRate, minPacingBps)
+	if capRate := s.maxPacingRate.Load(); capRate > 0 && rate > capRate {
+		return max(capRate, minPacingBps)
 	}
 	return rate
 }
@@ -185,7 +208,7 @@ func (s *Sender) OnPacketSent(
 	isRetransmittable bool,
 ) {
 	if isRetransmittable && bytesInFlight == 0 {
-		s.pacingRate = s.core.onTxStart(s.sampler.isAppLimited, s.maxPacingRate, s.pacingRate)
+		s.pacingRate = s.core.onTxStart(s.sampler.isAppLimited, s.maxPacingRate.Load(), s.pacingRate)
 	}
 	s.pacer.onPacketSent(sentTime, bytes, s.pacerRateBps())
 	s.sampler.onPacketSent(sentTime, bytesInFlight, packetNumber, bytes, s.maxDatagramSize, isRetransmittable)
@@ -249,6 +272,16 @@ func (s *Sender) OnCongestionEventEx(
 	rttUs := s.sampleRTTUs(rs.rttUs, len(ackedPackets) > 0)
 	srttUs := s.currentSRTTUs(rttUs)
 
+	if rs.ackedPkts > 0 {
+		s.ackedTotal.Add(uint64(rs.ackedPkts))
+	}
+	if rs.losses > 0 {
+		s.lostTotal.Add(uint64(rs.losses))
+	}
+	if srttUs > 0 {
+		s.srttNs.Store(int64(srttUs) * 1000)
+	}
+
 	s.updateRecovery(ackedPackets, rs.largestLost, mss, srttUs)
 
 	isCwndLim := s.wasCwndLim || priorInFlight+s.maxDatagramSize >= cwndBytes
@@ -261,7 +294,7 @@ func (s *Sender) OnCongestionEventEx(
 
 	in := ackIn{
 		nowUs:             nowUs,
-		maxPacingRate:     s.maxPacingRate,
+		maxPacingRate:     s.maxPacingRate.Load(),
 		currentPacingRate: s.pacingRate,
 		delivered:         s.sampler.deliveredPkts,
 		priorDelivered:    rs.priorDelivered,
@@ -287,6 +320,9 @@ func (s *Sender) OnCongestionEventEx(
 	s.core.onAck(&s.params, &in, &out)
 	s.cwnd = max(out.cwnd, minCwndPkts)
 	s.pacingRate = out.pacingRate
+	if s.core.minRTTUs > 0 {
+		s.minRTTNs.Store(int64(s.core.minRTTUs) * 1000)
+	}
 }
 
 func (s *Sender) updateRecovery(acked []congestion.AckedPacketInfo, largestLost congestion.PacketNumber, mss, srtt uint32) {
@@ -330,7 +366,7 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 	if refRTT == 0 {
 		refRTT = defaultInitRTTUs
 	}
-	s.pacingRate = cwndToRateBps(s.cwnd, mss, refRTT, gainUnit, s.maxPacingRate)
+	s.pacingRate = cwndToRateBps(s.cwnd, mss, refRTT, gainUnit, s.maxPacingRate.Load())
 }
 
 func (s *Sender) SetMaxDatagramSize(size congestion.ByteCount) {

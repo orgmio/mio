@@ -13,7 +13,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "2.0.2"
+const Version = "2.0.3"
 const ProtocolVersion = protocol.Version
 
 func getVersion() *cobra.Command {
