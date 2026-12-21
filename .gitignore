@@ -42,3 +42,6 @@ go.work.sum
 
 # Fuck macOS
 .DS_Store
+
+# Temp
+tmp*

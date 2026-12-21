@@ -8,7 +8,7 @@ import (
 
 func Execute() {
 	root := &cobra.Command{Use: "mio"}
-	root.AddCommand(newVersionCommand())
+	root.AddCommand(Check(), Keygen(), getVersion())
 	if err := root.Execute(); err != nil {
 		os.Exit(1)
 	}

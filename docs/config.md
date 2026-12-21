@@ -69,14 +69,14 @@ public_key = "mio keygen 输出的 PublicKey"
 - outbounds字段
 
 > 该项目内置的socks5不支持设置密码，因socks5只是一个连接器，这里尽可能保持简单。
+>
+> 注意不要将 `socks5_udp` 与下面的 `transport` 混淆：`socks5_udp` 管的是本地应用能不能往代理里塞 UDP 包；`transport` 管的是 mio 客户端与服务端之间的**外层隧道**走 TCP 还是 QUIC（UDP）。即使 `socks5_udp = false`，外层隧道在 `transport = "auto"` 下依然会自动升级使用 QUIC。有关它为什么默认为 `false`，参见 [SOCKS5 UDP 与 QUIC 隧道](socks5-udp.md)。
 
 `socks_listen`：本地socks5监听的IP地址。
 
 `socks_listen_port`：本地socks5监听的端口。
 
 `socks5_udp`：选填，默认 `false`。控制本地 SOCKS5 入站是否接受应用的 `UDP ASSOCIATE` 请求（即**内层被代理流量**是否允许 UDP）。
-
-> 注意不要将 `socks5_udp` 与下面的 `transport` 混淆：`socks5_udp` 管的是本地应用能不能往代理里塞 UDP 包；`transport` 管的是 mio 客户端与服务端之间的**外层隧道**走 TCP 还是 QUIC（UDP）。即使 `socks5_udp = false`，外层隧道在 `transport = "auto"` 下依然会自动升级使用 QUIC。有关它为什么默认为 `false`，参见 [SOCKS5 UDP 与 QUIC 隧道](socks5-udp.md)。
 
 `server`：远端服务器地址。
 

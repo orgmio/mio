@@ -12,8 +12,9 @@ import (
 )
 
 const Version = "2.0.0"
+const ProtocolVersion = "4.0.0"
 
-func newVersionCommand() *cobra.Command {
+func getVersion() *cobra.Command {
 	var nameOnly bool
 	cmd := &cobra.Command{
 		Use:   "version",
