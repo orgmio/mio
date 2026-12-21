@@ -1,7 +1,7 @@
 package main
 
-import "github.com/orgmio/mio/cmd"
+import "github.com/orgmio/mio/command"
 
 func main() {
-	cmd.Execute()
+	command.Execute()
 }
