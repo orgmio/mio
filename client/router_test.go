@@ -13,9 +13,11 @@ import (
 
 type noopAssoc struct{}
 
-func (noopAssoc) Send(string, []byte) error                  { return nil }
-func (noopAssoc) Receive([]byte) (int, netip.AddrPort, error) { return 0, netip.AddrPort{}, net.ErrClosed }
-func (noopAssoc) Close() error                               { return nil }
+func (noopAssoc) Send(string, []byte) error { return nil }
+func (noopAssoc) Receive([]byte) (int, netip.AddrPort, error) {
+	return 0, netip.AddrPort{}, net.ErrClosed
+}
+func (noopAssoc) Close() error { return nil }
 
 type fakePath struct {
 	name      string

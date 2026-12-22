@@ -131,7 +131,7 @@ func (m *minmax) runningMax(win, t, meas uint32) uint32 {
 	return m.subwinUpdate(win, val)
 }
 
-// coreState 严格对齐 libcubo v0.3.6 核心状态机（纯 Go 二次实现）。
+// coreState 以 libcubo v1.0.0 为基础，保留 MIO 的随机丢包判定。
 type coreState struct {
 	maxBW            minmax
 	targetRate       uint32
@@ -166,6 +166,7 @@ type coreState struct {
 	candidates    uint8
 	waitRounds    uint8
 	policer       bool
+	replacing     bool
 	lossy         uint8
 }
 
@@ -376,7 +377,7 @@ func (c *coreState) init(p *params, nowUs uint64, srttUs, cwnd, mss uint32, maxP
 	}
 	rtt := srttUs
 	if rtt == 0 {
-		rtt = uint32(usecPerMs)
+		rtt = defaultInitRTTUs
 	} else {
 		c.minRTTUs = srttUs
 		c.flags |= flagHasRTT
@@ -389,6 +390,7 @@ func (c *coreState) probeGain(p *params) uint32 {
 	if c.policer {
 		return min(269, p.probeGain)
 	}
+
 	idx := min(int(c.step), 2)
 	return min(gains[idx], p.probeGain)
 }
@@ -449,11 +451,58 @@ func (c *coreState) setBaseline(rtt, now uint32) {
 	c.queued = 0
 }
 
+func (c *coreState) heavyLoss() bool {
+	return c.roundDelivered >= 32 && 49*uint32(c.roundLosses) >= uint32(c.roundDelivered)
+}
+
+// MIO 在长 RTT 路径区分随机丢包和排队拥塞。
+func (c *coreState) isQueuedRTT(in *ackIn) bool {
+	if c.queued > 0 {
+		return true
+	}
+	if c.samples > 0 && 2*uint32(c.elevated) >= uint32(c.samples) {
+		return true
+	}
+	if c.minRTTUs > 0 && in.srttUs > c.minRTTUs+max(5000, c.minRTTUs/20*3) {
+		return true
+	}
+	return false
+}
+
 func (c *coreState) severeCongestion(in *ackIn) bool {
-	return in.caState == caCWR || in.caState == caLoss ||
-		c.shrinkBW != 0 ||
-		(c.roundDelivered >= 32 && c.roundLosses > 0 &&
-			49*uint32(c.roundLosses) >= uint32(c.roundDelivered))
+	return in.caState == caCWR || in.caState == caLoss || c.shrinkBW != 0 ||
+		(c.roundLosses > 0 && c.roundDelivered >= 32 &&
+			(4*uint32(c.roundLosses) >= uint32(c.roundDelivered) ||
+				(49*uint32(c.roundLosses) >= uint32(c.roundDelivered) &&
+					(c.queued > 0 || (c.minRTTUs > 0 && c.minRTTUs <= shortRTTUs) ||
+						(c.samples > 0 && 2*uint32(c.elevated) >= uint32(c.samples))))))
+}
+
+// 恢复窗口或补发造成的突发不能作为新的限速证据。
+func (c *coreState) recoveryBurst(in *ackIn) bool {
+	if c.lossy < 2 {
+		return false
+	}
+	if c.flags&flagRestore != 0 {
+		return true
+	}
+	r := c.minRTTUs
+	if in.caState != caRecovery || r == 0 || in.srttUs == 0 {
+		return false
+	}
+	return in.srttUs <= r+r/20 && in.cwnd <= scaleQ8(c.bdpPkts(in.mss), 384)
+}
+
+// 补计重传消耗的发送预算，估算值不能抬高带宽峰值。
+func (c *coreState) accountRetransmits(in *ackIn, bw uint32) {
+	d := c.roundBWHi
+	if in.caState != caRecovery || c.caStatePrev != caRecovery || c.flags&flagWait == 0 ||
+		c.flags&flagRestricted != 0 || c.samples == 0 || c.lossy < 2 || c.policer || c.queued != 0 ||
+		c.roundDelivered < 32 || c.heavyLoss() || d >= bw || in.srttUs == 0 || in.srttUs > c.minRTTUs+c.minRTTUs/2 {
+		return
+	}
+	cost := uint64(d) * uint64(c.roundLosses) / uint64(c.roundDelivered)
+	c.maxBW.runningMax(bwWinRounds, c.roundCnt, uint32(min(cost+uint64(d), uint64(bw))))
 }
 
 func (c *coreState) lowFlightTarget(in *ackIn, bdp uint32) bool {
@@ -512,7 +561,11 @@ func (c *coreState) finishRound(in *ackIn) {
 	bw := c.maxBW.get()
 	d := c.roundBWHi
 	high := c.samples > 0 && 10*uint32(c.elevated) > 9*uint32(c.samples)
-	loss := c.roundDelivered >= 32 && c.roundLosses > 0 && 49*uint32(c.roundLosses) >= uint32(c.roundDelivered)
+	queuedRTT := high || c.isQueuedRTT(in)
+	loss := c.heavyLoss()
+	extremeLoss := c.roundDelivered >= 32 && 4*uint32(c.roundLosses) >= uint32(c.roundDelivered)
+	congLoss := loss && (queuedRTT || c.isShortRTT() || extremeLoss || in.caState == caCWR || in.caState == caLoss)
+
 	limited := (c.flags & flagLimited) != 0
 	wasCapped := c.rateCapped != 0
 	shrunk := false
@@ -528,9 +581,15 @@ func (c *coreState) finishRound(in *ackIn) {
 		} else {
 			c.lossy = 0
 		}
-		if !high && uint32(c.roundLosses)*8 > uint32(c.roundDelivered) && c.roundDelivered >= 32 &&
-			(c.isShortRTT() || c.phase == phaseActiveProbe) {
+		if !c.policer && !high && c.roundDelivered >= 64 && 4*uint32(c.roundLosses) > uint32(c.roundDelivered) &&
+			(c.isShortRTT() || c.phase == phaseActiveProbe) && !c.recoveryBurst(in) {
+			if !c.isShortRTT() && c.flags&flagProbeActive == 0 {
+				c.baseRate = bw
+			}
 			c.policer = true
+		}
+		if high || c.shrinkBW != 0 || bw >= c.baseRate {
+			c.replacing = false
 		}
 		if high {
 			c.queued = uint8(min(uint32(c.queued)+1, 2))
@@ -545,26 +604,27 @@ func (c *coreState) finishRound(in *ackIn) {
 			} else {
 				c.stallRounds++
 			}
-			c.startupGuard = loss && !guarded && c.stallRounds == 0 &&
+			c.startupGuard = congLoss && !guarded && c.stallRounds == 0 &&
 				c.roundLosses <= 2 && c.samples > 0 && c.elevated == 0 &&
 				!c.isShortRTT() && in.srttUs > 0 &&
 				in.srttUs <= c.minRTTUs+c.minRTTUs/10 &&
 				in.caState != caLoss
-			if (loss && !c.startupGuard) || c.stallRounds >= 4 ||
+			if (congLoss && !c.startupGuard) || c.stallRounds >= 4 ||
 				((guarded || c.queued >= 2) && c.stallRounds > 0) {
 				c.phase = phaseDrain
 				c.phaseStartUs = uint32(in.nowUs)
 				c.startupGuard = false
 			}
 		}
-		if (high || c.roundLosses > 0) && 100*uint64(d) < 74*uint64(bw) &&
+		if (high || congLoss) && 100*uint64(d) < 74*uint64(bw) &&
 			(c.shrinkBW != 0 || !wasCapped) {
 			if c.shrinkBW != 0 {
-				bw = c.maxBW.reset(c.roundCnt, max(c.shrinkBW, d))
+				c.baseRate = c.maxBW.reset(c.roundCnt, max(c.shrinkBW, d))
 				c.savedCwnd = c.bdpPkts(in.mss)
 				c.shrinkBW = 0
 				shrunk = true
 			} else {
+				c.replacing = false
 				c.shrinkBW = d
 				c.savedCwnd = min(c.savedCwnd, scaleQ8(rateToPkts(d, c.minRTTUs, in.mss), 640))
 			}
@@ -576,17 +636,17 @@ func (c *coreState) finishRound(in *ackIn) {
 			c.flags &^= flagRestricted
 			c.step = 0
 		} else if c.phase == phaseActiveProbe &&
-			(loss || c.shrinkBW != 0 ||
-				(!wasCapped && c.queued >= 2 && 100*uint64(d) < 74*uint64(bw))) {
+			(congLoss || c.shrinkBW != 0) {
 			c.cruise(uint32(in.nowUs), 4)
 			c.flags |= flagRestricted
-			if (high && c.shrinkBW != 0) || (c.queued >= 2 && c.roundLosses == 0) {
-				c.targetRate = min(bw, d)
-			} else {
-				c.targetRate = bw
+			if high && c.shrinkBW != 0 {
+				c.targetRate = d
 			}
 			c.step = 0
 		} else if c.shrinkBW == 0 {
+			if !wasCapped && c.phase == phaseActiveProbe {
+				c.accountRetransmits(in, bw)
+			}
 			if (c.flags&flagRestricted) != 0 && in.caState == caRecovery && c.waitRounds > 3 {
 				c.waitRounds = 3
 			}
@@ -651,7 +711,11 @@ func (c *coreState) measure(in *ackIn) uint32 {
 
 func (c *coreState) refillGain(in *ackIn, bdp uint32) uint32 {
 	r := c.minRTTUs
-	if in.caState != caRecovery || c.shrinkBW != 0 || c.queued != 0 ||
+	bw := c.maxBW.get()
+	if bw >= c.baseRate {
+		c.replacing = false
+	}
+	if c.shrinkBW != 0 || c.queued != 0 ||
 		in.isAppLimited || in.isRwndLimited || in.ackedSacked == 0 ||
 		in.rsRTTUs <= 0 || r == 0 {
 		return 0
@@ -660,10 +724,25 @@ func (c *coreState) refillGain(in *ackIn, bdp uint32) uint32 {
 	if flat && c.phase == phaseFastStart {
 		return startupRefillGain
 	}
-	if flat && c.lossy >= 2 {
+	if c.phase != phaseActiveProbe || in.srttUs > r+r/2 {
+		return 0
+	}
+	if flat && c.lossy >= 2 && !c.policer {
 		return 320
 	}
-	if c.phase != phaseActiveProbe || c.lossy == 0 || c.policer ||
+	if c.policer {
+		if !flat || c.lossy < 2 {
+			return 0
+		}
+		if c.flags&flagRestricted == 0 && 50*uint64(bw) < 49*uint64(c.baseRate) {
+			c.replacing = true
+		}
+		if c.replacing {
+			return 320
+		}
+		return 0
+	}
+	if c.severeCongestion(in) || c.lossy == 0 ||
 		(c.flags&(flagRestricted|flagDraining)) != 0 ||
 		100*uint32(c.roundLosses) > bdp || in.srttUs == 0 ||
 		in.srttUs > r+r/10 ||
@@ -676,17 +755,20 @@ func (c *coreState) refillGain(in *ackIn, bdp uint32) uint32 {
 	return 282 // 1.10x
 }
 
-func (c *coreState) advance(p *params, in *ackIn, d uint32) {
+func (c *coreState) advance(p *params, in *ackIn, d, bw, bdp, refill uint32) {
 	now := uint32(in.nowUs)
 	ms := nowMs(in.nowUs)
 	age := ms - c.minRTTStampMs
 	elapsed := now - c.phaseStartUs
 	r := c.minRTTUs
-	bw := c.maxBW.get()
-	bdp := c.bdpPkts(in.mss)
 	blocked := in.isAppLimited || in.isRwndLimited
-	loss := in.caState >= caCWR || in.rsLosses > 0
 	severe := c.severeCongestion(in)
+	var loss, benignRecovery bool
+	if in.caState >= caCWR || in.rsLosses > 0 || severe {
+		benignRecovery = in.caState == caRecovery && !c.isShortRTT() && !severe && !c.isQueuedRTT(in)
+		loss = in.caState == caCWR || in.caState == caLoss || severe ||
+			(in.rsLosses > 0 && (c.isQueuedRTT(in) || c.isShortRTT()))
+	}
 
 	if loss {
 		c.step = 0
@@ -784,7 +866,7 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		return
 	}
 	if c.recoveryProbe && (c.flags&flagProbeActive) != 0 && (c.flags&flagIdleRestart) == 0 {
-		if in.caState == caRecovery && in.rsLosses <= 0 && !severe && !blocked && elapsed < r {
+		if in.caState == caRecovery && in.rsLosses <= 0 && !severe && !blocked && elapsed < r && in.srttUs <= r+r/2 && !c.policer {
 			return
 		}
 		c.cruise(now, 4)
@@ -800,7 +882,12 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		}
 		if blocked || (c.flags&flagProbeActive) != 0 || in.caState != caRecovery {
 			wasProbing := (c.flags & flagProbeActive) != 0
-			c.cruise(now, 1)
+			rounds := uint8(1)
+			if wasProbing && in.caState == caRecovery && c.policer && bdp < 32 && !blocked && !severe &&
+				c.queued == 0 && in.srttUs > 0 && in.srttUs <= r+r/10 {
+				rounds = 4
+			}
+			c.cruise(now, rounds)
 			if !wasProbing && !severe && (c.flags&flagMeasure) == 0 && c.lowFlightTarget(in, bdp) {
 				c.armMeasurement(in.delivered)
 			}
@@ -813,8 +900,7 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 	if (c.flags&flagWait) != 0 && (c.flags&flagProbeActive) == 0 &&
 		in.caState == caRecovery && !severe && in.rsLosses <= 0 &&
 		!c.policer && uint64(elapsed) >= uint64(c.waitRounds)*uint64(r) && d > 0 &&
-		c.refillGain(in, bdp) == 0 &&
-		(in.cwnd < bdp || (d < bw && (in.srttUs == 0 || in.srttUs <= r+(r>>1)))) {
+		refill == 0 && in.srttUs <= r+r/2 && (in.cwnd < bdp || d < bw) {
 		c.flags &^= flagWait
 		c.flags |= flagProbeActive
 		c.recoveryProbe = true
@@ -823,7 +909,7 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		c.probeDelivered = in.delivered
 		return
 	}
-	if in.caState >= caCWR && (c.flags&flagProbeActive) == 0 {
+	if in.caState >= caCWR && !benignRecovery && (c.flags&flagProbeActive) == 0 {
 		return
 	}
 	if (c.flags & flagProbeActive) != 0 {
@@ -845,6 +931,7 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 		}
 		if c.step > 0 {
 			c.policer = false
+			c.replacing = false
 		}
 		c.flags &^= flagProbeActive | flagProbeOK
 		if in.packetsInFlight <= bdp || (c.queued >= 2 && 100*uint64(d) >= 99*uint64(c.baseRate)) {
@@ -882,19 +969,28 @@ func (c *coreState) advance(p *params, in *ackIn, d uint32) {
 func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 	cwnd := in.cwnd
 	pace := in.currentPacingRate
-	recovery := in.caState >= caCWR
 
 	c.observeRTT(in, nowMs(in.nowUs))
 	d := c.measure(in)
-	c.advance(p, in, d)
-
 	bw := c.maxBW.get()
 	bdp := c.bdpPkts(in.mss)
+	var refill uint32
+	if in.caState == caRecovery {
+		refill = c.refillGain(in, bdp)
+	}
+	c.advance(p, in, d, bw, bdp, refill)
+	if c.phase == phaseRefRTT || c.recoveryProbe {
+		refill = 0
+	}
+	recovery := in.caState >= caCWR
+	if recovery && in.caState == caRecovery && !c.isShortRTT() && !c.severeCongestion(in) && !c.isQueuedRTT(in) {
+		recovery = false
+	}
+
 	gain := c.pacingGainQ8(p)
-	refill := c.refillGain(in, bdp)
 	target := scaleQ8(bdp, c.cwndGainQ8(p))
 	restored := (c.flags & flagRestore) != 0
-	if restored {
+	if restored && c.phase != phaseRefRTT {
 		cwnd = min(max(c.savedCwnd, bdp), target)
 		c.flags &^= flagRestore
 	}
@@ -905,7 +1001,7 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 		if !restored {
 			cwnd = max(flight, min(cwnd, in.ssthresh))
 		}
-		if (c.flags&flagProbeActive) != 0 && in.caState == caRecovery && !c.severeCongestion(in) {
+		if c.recoveryProbe && !c.severeCongestion(in) {
 			cwnd = max(cwnd, min(target, scaleQ8(bdp, 333)))
 		}
 		if in.caState == caCWR {
@@ -949,11 +1045,11 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 				gain = refill
 			}
 		} else if recovery {
-			capGain := gainUnit
-			if (c.flags & flagProbeActive) != 0 {
-				capGain = 294
+			if c.recoveryProbe {
+				gain = min(gain, 294)
+			} else {
+				gain = min(gain, gainUnit)
 			}
-			gain = min(gain, capGain)
 		}
 		if (c.flags & flagRestricted) == 0 {
 			c.targetRate = scaleQ8(base, gain)
@@ -962,7 +1058,7 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 			c.rateCapped = 2
 		}
 		pace = bwToRateBps(base, gain, in.maxPacingRate)
-		if (c.flags&flagProbeActive) != 0 && bdp < minCwndPkts+4 && c.minRTTUs > 0 {
+		if (c.flags&flagProbeActive) != 0 && !c.policer && !c.recoveryProbe && bdp < minCwndPkts+4 && c.minRTTUs > 0 {
 			minPace := cwndToRateBps(max(cwnd, minCwndPkts+2), in.mss, c.minRTTUs, gain, in.maxPacingRate)
 			pace = max(pace, minPace)
 		}
@@ -975,7 +1071,7 @@ func (c *coreState) onAck(p *params, in *ackIn, out *ackOut) {
 	}
 	out.pacingRate = max(pace, 1)
 	if (c.flags&flagProbeActive) != 0 && c.minRTTUs > 50000 {
-		cwnd = min(cwnd, bdp+max(64, rateToPkts(bw, 24000, in.mss)))
+		cwnd = uint32(min(uint64(cwnd), uint64(bdp)+uint64(max(64, rateToPkts(bw, 24000, in.mss)))))
 	}
 	if c.policer && c.isShortRTT() {
 		cwnd = min(cwnd, scaleQ8(bdp, 384))
