@@ -4,7 +4,7 @@ import "testing"
 
 func TestPolicerRefill(t *testing.T) {
 	c := coreState{phase: phaseActiveProbe, step: 1, soft: true, baseline: 100000, rtt: 100000}
-	if c.probeGain() != 294 {
+	if c.probeGain() != 307 {
 		t.Fatal(c.probeGain())
 	}
 	a := ackIn{now: 200000}
@@ -60,7 +60,7 @@ func TestRecoveryProbeLimits(t *testing.T) {
 	c.measured, c.delivered, c.lost = 85, 85, 15
 	check(100000 * 64)
 	c.phase = phaseDrain
-	check(100000 * 205 / 4)
+	check(100000 * 192 / 4)
 }
 
 // 对齐 libcubo 的逐轮回放，持续处于恢复期，每个 RTT 汇总一次交付。
@@ -120,5 +120,61 @@ func TestRecoveryProbe(t *testing.T) {
 		if first == 0 || a.acked < 3600 || peak > 2000 {
 			t.Fatal("持续恢复期扩容不达标")
 		}
+	}
+}
+
+func TestRoundCompensation(t *testing.T) {
+	for _, tc := range []struct {
+		raw, sampleLost, want uint32
+	}{
+		{102000, 0, 110000},
+		{102001, 0, 113334},
+		{102001, 1, 110000},
+	} {
+		c := coreState{phase: phaseActiveProbe, rawBase: 100000, prev: feedback{random: true}}
+		c.remember(110000)
+		c.round = round{delivered: 90, measured: 90, lost: 10, raw: tc.raw, peak: tc.raw}
+		c.finish(&ackIn{pace: 120000 * 64, sampleLost: tc.sampleLost})
+		if c.bw != tc.want {
+			t.Fatalf("原始速率 %d，区间丢包 %d，带宽 %d，期望 %d", tc.raw, tc.sampleLost, c.bw, tc.want)
+		}
+	}
+}
+
+func TestProbeBackoff(t *testing.T) {
+	c := coreState{step: 1, rtt: 100000, bw: 100000}
+	c.enter(0, phaseCruise, false)
+	var a ackIn
+	advance := func(delta uint32, bw uint32, want phase) {
+		t.Helper()
+		a.now += delta
+		c.decide(&a, 100, false, false, bw, bw, false)
+		if c.phase != want {
+			t.Fatalf("时间 %d，阶段 %d，期望 %d", a.now, c.phase, want)
+		}
+	}
+	for _, wait := range []uint32{1, 2, 3, 4, 4} {
+		advance(wait*c.rtt-1, c.bw, phaseCruise)
+		advance(1, c.bw, phaseActiveProbe)
+		advance(149999, c.bw, phaseActiveProbe)
+		advance(1, c.bw, phaseDrain)
+		advance(1, c.bw, phaseCruise)
+	}
+	advance(4*c.rtt, c.bw, phaseActiveProbe)
+	advance(125000, 116250, phaseActiveProbe)
+	if c.step != 2 || c.backoff != 0 {
+		t.Fatalf("成功探测后档位 %d，退避 %d", c.step, c.backoff)
+	}
+}
+
+func TestProbeOverflow(t *testing.T) {
+	c := coreState{phase: phaseActiveProbe, step: 1, baseline: 100000,
+		round: round{raw: 98000, lost: 50, measured: 50, delivered: 50}}
+	if got := c.probeGain(); got != 320 {
+		t.Fatalf("溢出时探测增益 %d", got)
+	}
+	c.raw--
+	if got := c.probeGain(); got != 574 {
+		t.Fatalf("随机丢包时探测增益 %d", got)
 	}
 }

@@ -22,7 +22,7 @@ const (
 	minPacingBps       uint64 = 65536
 	initialCwndPackets        = 32
 	defaultInitRTTUs          = 60_000
-	Version                   = "v2.0.1-mio"
+	Version                   = "v2.0.2-mio"
 )
 
 // Use 在 QUIC 连接上安装用户态 cubo 拥塞控制器。
@@ -77,7 +77,7 @@ func NewSender(initialMaxDatagramSize congestion.ByteCount) *Sender {
 		lastSent:      invalidPacketNumber,
 		endRecoveryAt: invalidPacketNumber,
 	}
-	s.pacingRate = uint64(s.cwnd) * uint64(initialMaxDatagramSize) * usecPerSec * 13 / (4 * defaultInitRTTUs)
+	s.pacingRate = uint64(s.cwnd) * uint64(initialMaxDatagramSize) * usecPerSec * startupGain / (256 * defaultInitRTTUs)
 	s.pacer = newTokenPacer(initialMaxDatagramSize)
 	return s
 }

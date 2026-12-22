@@ -71,7 +71,7 @@ func TestCuboRecoverySsthreshNoStaleSlam(t *testing.T) {
 
 func TestCuboRestrictedNoSelfLock(t *testing.T) {
 	c := coreState{bw: 100000, round: round{peak: 60000, echo: true, delivered: 50, high: 50, measured: 50}}
-	c.finish()
+	c.finish(&ackIn{})
 	if c.suspect != 0 || c.bw != 100000 {
 		t.Fatalf("自限速触发降容 %+v", c)
 	}
