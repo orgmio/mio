@@ -63,7 +63,7 @@ func TestCuboFastStartAndProbeCycle(t *testing.T) {
 
 func TestCuboRecoverySsthreshNoStaleSlam(t *testing.T) {
 	c := coreState{phase: phaseActiveProbe, step: 1, rtt: 100000, savedCwnd: 20}
-	out := c.output(&ackIn{state: caRecovery, cwnd: 1200, srtt: 120000, mss: 1200}, 1067, 200000)
+	out := c.output(&ackIn{state: caRecovery, cwnd: 1200, srtt: 120000, mss: 1200}, 1067, 200000, false)
 	if out.cwnd < 1200 || out.ssthresh != 0 {
 		t.Fatalf("恢复时窗口异常 %+v", out)
 	}

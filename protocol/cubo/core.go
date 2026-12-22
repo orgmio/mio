@@ -186,6 +186,10 @@ func deliveryRate(bytes uint64, span uint32) uint32 {
 	return uint32(bytes * 15625 / uint64(span))
 }
 
+func liftedRTT(r, base uint64) bool {
+	return r >= base+max(5000, (base+19)/20)
+}
+
 func (c *coreState) sampleRate(a *ackIn) uint32 {
 	c.limited = c.limited || a.limited || a.idle
 	c.echo = c.echo || c.phase == phaseDrain || c.phase == phaseRefRTT || c.refresh
@@ -199,7 +203,7 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 	c.delivered += d
 	c.lost += min(a.lost, 65535-c.lost)
 	r, base := uint64(a.rtt), uint64(c.rtt)
-	lifted := r >= base+max(5000, (base+19)/20)
+	lifted := liftedRTT(r, base)
 	if r > 0 && d > 0 {
 		c.measured += d
 		c.noLift = c.noLift || !lifted
@@ -221,7 +225,7 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 		overflow := lifted && a.sampleLost >= a.sample && uint64(v)*100 < uint64(c.bw)*74
 		if !burst && !overflow {
 			capRate := sat(a.pace / 64)
-			if a.state == caOpen && (c.phase == phaseActiveProbe || c.phase == phaseFastStart) && v <= c.bw {
+			if (a.state == caOpen || c.prev.random) && (c.phase == phaseActiveProbe || c.phase == phaseFastStart) && v <= c.bw {
 				capRate = min(capRate, c.bw)
 			}
 			extra := uint64(a.sampleLost) * uint64(a.mss)
@@ -251,7 +255,14 @@ func (c *coreState) enter(now uint32, p phase, slow bool) {
 	}
 }
 
-func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint32) {
+func (c *coreState) recoveryProbe(a *ackIn) bool {
+	return a.state == caRecovery && c.prev.random && !c.aboveLow && !c.limited &&
+		!c.soft && !c.refresh && c.streak == 0 && a.acked > 0 && a.rtt > 0 && a.srtt > 0 &&
+		!liftedRTT(uint64(a.rtt), uint64(c.rtt)) && 10*uint64(a.srtt) <= 11*uint64(c.rtt) &&
+		c.measured == c.delivered && (c.delivered < 32 || 17*c.lost < 3*c.delivered)
+}
+
+func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint32, probe bool) {
 	now, f := a.now, c.prev
 	t, r := uint64(now-c.since), uint64(c.rtt)
 	switch {
@@ -287,7 +298,7 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 		if fresh {
 			c.refresh = false
 		}
-		if a.state != caOpen || a.limited {
+		if (a.state != caOpen && !probe) || a.limited {
 			return
 		}
 		age := now - c.refreshed
@@ -307,7 +318,13 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.enter(now, phaseDrain, true)
 			return
 		}
-		if a.state != caOpen || a.limited || f.moderate {
+		if a.state == caRecovery {
+			if t >= 2*r {
+				c.enter(now, phaseCruise, false)
+			}
+			return
+		}
+		if a.limited || f.moderate {
 			return
 		}
 		if c.soft && t <= 2*r && uint64(v)*10 >= 11*uint64(c.baseline) {
@@ -351,11 +368,12 @@ func (c *coreState) onAck(a *ackIn) ackOut {
 	v := c.sampleRate(a)
 	b := max(c.bw, c.peak)
 	bdp := packets(b, c.rtt, a.mss)
-	c.decide(a, bdp, boundary, fresh, v, b)
-	return c.output(a, bdp, b)
+	probe := v > 0 && c.recoveryProbe(a)
+	c.decide(a, bdp, boundary, fresh, v, b, probe)
+	return c.output(a, bdp, b, probe)
 }
 
-func (c *coreState) output(a *ackIn, bdp, b uint32) ackOut {
+func (c *coreState) output(a *ackIn, bdp, b uint32, probe bool) ackOut {
 	r := uint64(c.rtt)
 	severe := a.state >= caCWR || r > 0 && 2*uint64(a.srtt) > 3*r
 	protect := a.state == caRecovery && r > 0 && 100*uint64(a.srtt) <= 135*r && !c.prev.severe
@@ -377,7 +395,14 @@ func (c *coreState) output(a *ackIn, bdp, b uint32) ackOut {
 	case phaseRefRTT:
 		g, w = 218, max(16, bdp/4)
 	}
-	if protect || (a.idle || c.prev.moderate) && g > 256 {
+	if a.state == caRecovery {
+		// 恢复期只用首档探测，保留排空和 RTT 校准的减速。
+		if probe && (c.phase == phaseActiveProbe || c.phase == phaseFastStart && c.stall >= 2) {
+			g = 320
+		} else {
+			g = min(g, 256)
+		}
+	} else if (a.idle || c.prev.moderate) && g > 256 {
 		g = 256
 	}
 	if b == 0 && r > 0 {

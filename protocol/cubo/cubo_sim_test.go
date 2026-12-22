@@ -42,6 +42,7 @@ type simConfig struct {
 	bwBps       func(elapsed time.Duration) uint64
 	baseRTT     time.Duration
 	lossRate    float64
+	lossFrom    time.Duration
 	queueBytes  int64 // 0 表示不限队列
 	duration    time.Duration
 	measureFrom time.Duration
@@ -168,7 +169,7 @@ func runBottleSim(cfg simConfig) simResult {
 						dropped = true
 					}
 				}
-				if !dropped && cfg.lossRate > 0 && rng.Float64() < cfg.lossRate {
+				if !dropped && elapsed >= cfg.lossFrom && cfg.lossRate > 0 && rng.Float64() < cfg.lossRate {
 					dropped = true
 				}
 				var ackTime monotime.Time
@@ -281,5 +282,22 @@ func TestCuboSimReport(t *testing.T) {
 	}
 	if resDrop.goodputMbps < 150 {
 		t.Fatalf("300->50->300 recovery goodput %.1f Mbps < 150 Mbps", resDrop.goodputMbps)
+	}
+}
+
+func TestCuboLossAfterDrop(t *testing.T) {
+	res := runBottleSim(simConfig{
+		bwBps: func(e time.Duration) uint64 {
+			if e >= 3*time.Second && e < 6*time.Second {
+				return 240_000_000 / 8
+			}
+			return 400_000_000 / 8
+		},
+		baseRTT: 100 * time.Millisecond, lossFrom: 3 * time.Second, lossRate: 0.02,
+		queueBytes: 4 << 20, duration: 12 * time.Second, measureFrom: 7 * time.Second, seed: 42,
+	})
+	t.Logf("恢复后 %.1f Mbps，峰值排队 %.1f ms", res.goodputMbps, res.peakQueueMs)
+	if res.goodputMbps < 360 {
+		t.Fatal("持续随机丢包下未恢复到链路容量的 90%")
 	}
 }
