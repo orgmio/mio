@@ -153,3 +153,41 @@ func TestCuboRoundBoundary(t *testing.T) {
 		t.Fatalf("交付序号回绕后轮次错误 %+v", c)
 	}
 }
+
+func TestCuboQuicGoCallbacksNoDoubleCount(t *testing.T) {
+	s := NewSender(1200)
+	base := monotime.Now()
+	const rtt = 50 * time.Millisecond
+	const pkt = congestion.ByteCount(1200)
+
+	// 先建立基准 RTT 与非零 refreshed 时间戳，复现真实 quic-go 回调顺序。
+	s.OnPacketSent(base, 0, 1, pkt, true)
+	t1 := base.Add(rtt)
+	s.OnPacketAcked(1, pkt, pkt, t1)
+	s.OnCongestionEventEx(pkt, t1, []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: pkt}}, nil)
+
+	// 发送 4 个包：2 号丢包，3..5 号确认；按 quic-go 顺序先触发旧回调再触发 OnCongestionEventEx。
+	tSend := base.Add(2 * time.Second)
+	for pn := congestion.PacketNumber(2); pn <= 5; pn++ {
+		s.OnPacketSent(tSend, congestion.ByteCount(pn-2)*pkt, pn, pkt, true)
+	}
+	t2 := tSend.Add(rtt)
+	s.OnCongestionEvent(2, pkt, 4*pkt)
+	acked := make([]congestion.AckedPacketInfo, 0, 3)
+	for pn := congestion.PacketNumber(3); pn <= 5; pn++ {
+		s.OnPacketAcked(pn, pkt, 4*pkt, t2)
+		acked = append(acked, congestion.AckedPacketInfo{PacketNumber: pn, BytesAcked: pkt})
+	}
+	s.OnCongestionEventEx(4*pkt, t2, acked, []congestion.LostPacketInfo{{PacketNumber: 2, BytesLost: pkt}})
+
+	st := s.Stats()
+	if st.Acked != 4 || st.Lost != 1 {
+		t.Fatalf("统计异常 acked=%d lost=%d，期望 4/1", st.Acked, st.Lost)
+	}
+	if s.core.measured != s.core.delivered {
+		t.Fatalf("测得包数与交付包数不一致 measured=%d delivered=%d", s.core.measured, s.core.delivered)
+	}
+	if s.core.phase == phaseRefRTT {
+		t.Fatal("旧丢包回调误触发 phaseRefRTT")
+	}
+}

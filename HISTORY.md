@@ -78,3 +78,7 @@ AI 默认只做一次相关的轻量用户态模拟，真实环境由用户测�
 ## 2026-12-22 13:45:55 UTC+0800
 > 用户要求将 libcubo v2.0.1（2bcdbbd）的恢复期探测同步到 MIO。
 Go 版用统一的低延迟恢复探测替代原先依赖降容前峰值的限制。持续 Recovery 逐轮回放与 C 版末轮均为 380 Mbps。QUIC 逐包模拟在 180 ms、5% 丢包下为 231.6 Mbps，仍低于 320 Mbps，保留改动供实测。两种测试的结果不能混用。
+
+## 2026-12-22 14:04:30 UTC+0800
+> 用户实测 MIO 仅 160 Mbps，而 BBR + Hysteria 2 可达 400 Mbps，排查 QUIC 拥塞控制回调。
+`HyNetworks/quic-go` 在 `sent_packet_handler.go` 中即使检测到 `CongestionControlEx`，仍会在 `OnCongestionEventEx` 之前逐包调用 `OnPacketAcked` 和 `OnCongestionEvent`。因此 `protocol/cubo.Sender` 的 `OnPacketAcked` 与 `OnCongestionEvent` 必须保持空实现；若转发到 `OnCongestionEventEx`，会导致确认/丢包双倍计数、`measured != delivered` 使随机丢包与恢复期探测失效，且 `OnCongestionEvent` 传 `eventTime=0` 会引发 `uint32` 时间差下溢误触发 `phaseRefRTT`。

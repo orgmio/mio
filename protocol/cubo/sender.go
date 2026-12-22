@@ -215,28 +215,21 @@ func (s *Sender) OnPacketSent(
 	}
 }
 
+// HyNetworks/quic-go 在调用 OnCongestionEventEx 前仍会逐包触发 OnPacketAcked 和 OnCongestionEvent，
+// 实现 CongestionControlEx 时此处必须留空，避免重复计数及无时间戳回调破坏状态机。
 func (s *Sender) OnPacketAcked(
-	number congestion.PacketNumber,
-	ackedBytes congestion.ByteCount,
-	priorInFlight congestion.ByteCount,
-	eventTime monotime.Time,
+	_ congestion.PacketNumber,
+	_ congestion.ByteCount,
+	_ congestion.ByteCount,
+	_ monotime.Time,
 ) {
-	s.OnCongestionEventEx(priorInFlight, eventTime, []congestion.AckedPacketInfo{{
-		PacketNumber: number,
-		BytesAcked:   ackedBytes,
-		ReceivedTime: eventTime,
-	}}, nil)
 }
 
 func (s *Sender) OnCongestionEvent(
-	number congestion.PacketNumber,
-	lostBytes congestion.ByteCount,
-	priorInFlight congestion.ByteCount,
+	_ congestion.PacketNumber,
+	_ congestion.ByteCount,
+	_ congestion.ByteCount,
 ) {
-	s.OnCongestionEventEx(priorInFlight, 0, nil, []congestion.LostPacketInfo{{
-		PacketNumber: number,
-		BytesLost:    lostBytes,
-	}})
 }
 
 func (s *Sender) OnCongestionEventEx(
