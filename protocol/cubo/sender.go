@@ -22,7 +22,7 @@ const (
 	minPacingBps       uint64 = 65536
 	initialCwndPackets        = 32
 	defaultInitRTTUs          = 60_000
-	Version                   = "v1.0.0-mio"
+	Version                   = "v2.0.0-mio"
 )
 
 // Use 在 QUIC 连接上安装用户态 cubo 拥塞控制器。
@@ -36,8 +36,7 @@ type Sender struct {
 	pacer    tokenPacer
 	sampler  *rateSampler
 
-	core   coreState
-	params params
+	core coreState
 
 	epochBase       monotime.Time
 	maxDatagramSize congestion.ByteCount
@@ -58,7 +57,6 @@ type Sender struct {
 	caState       caState
 	lastSent      congestion.PacketNumber
 	endRecoveryAt congestion.PacketNumber
-	wasCwndLim    bool
 }
 
 var _ congestion.CongestionControlEx = (*Sender)(nil)
@@ -69,17 +67,17 @@ func NewSender(initialMaxDatagramSize congestion.ByteCount) *Sender {
 		initialMaxDatagramSize = congestion.InitialPacketSize
 	}
 	s := &Sender{
-		params:          defaultParams(),
+		core:            coreState{step: 1, since: uint32(usecPerSec), refreshed: uint32(usecPerSec)},
 		sampler:         newRateSampler(),
 		maxDatagramSize: initialMaxDatagramSize,
 		cwnd:            initialCwndPackets,
 		cwndClamp:       uint32(congestion.MaxCongestionWindowPackets),
-		ssthresh:        infiniteSsthresh,
-		caState:         caOpen,
-		lastSent:        invalidPacketNumber,
-		endRecoveryAt:   invalidPacketNumber,
+
+		caState:       caOpen,
+		lastSent:      invalidPacketNumber,
+		endRecoveryAt: invalidPacketNumber,
 	}
-	s.pacingRate = s.core.init(&s.params, usecPerSec, 0, s.cwnd, uint32(initialMaxDatagramSize), 0)
+	s.pacingRate = uint64(s.cwnd) * uint64(initialMaxDatagramSize) * usecPerSec * 13 / (4 * defaultInitRTTUs)
 	s.pacer = newTokenPacer(initialMaxDatagramSize)
 	return s
 }
@@ -191,11 +189,7 @@ func (s *Sender) HasPacingBudget(now monotime.Time) bool {
 }
 
 func (s *Sender) CanSend(bytesInFlight congestion.ByteCount) bool {
-	can := bytesInFlight < s.GetCongestionWindow()
-	if !can {
-		s.wasCwndLim = true
-	}
-	return can
+	return bytesInFlight < s.GetCongestionWindow()
 }
 
 func (s *Sender) MaybeExitSlowStart() {}
@@ -207,8 +201,8 @@ func (s *Sender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
-	if isRetransmittable && bytesInFlight == 0 {
-		s.pacingRate = s.core.onTxStart(s.sampler.isAppLimited, s.maxPacingRate.Load(), s.pacingRate)
+	if isRetransmittable && bytesInFlight == 0 && s.core.bw > 0 {
+		s.pacingRate = uint64(s.core.bw) * 64
 	}
 	s.pacer.onPacketSent(sentTime, bytes, s.pacerRateBps())
 	s.sampler.onPacketSent(sentTime, bytesInFlight, packetNumber, bytes, s.maxDatagramSize, isRetransmittable)
@@ -218,8 +212,6 @@ func (s *Sender) OnPacketSent(
 		if bytesInFlight == 0 {
 			s.sampler.markAppLimited()
 		}
-	} else if isRetransmittable {
-		s.wasCwndLim = true
 	}
 }
 
@@ -255,7 +247,6 @@ func (s *Sender) OnCongestionEventEx(
 ) {
 	nowUs := s.nowUs(eventTime)
 	mss := uint32(max(s.maxDatagramSize, 1))
-	cwndBytes := s.GetCongestionWindow()
 
 	inFlight := priorInFlight
 	for _, p := range ackedPackets {
@@ -282,69 +273,43 @@ func (s *Sender) OnCongestionEventEx(
 		s.srttNs.Store(int64(srttUs) * 1000)
 	}
 
-	s.updateRecovery(ackedPackets, rs.largestLost, mss, srttUs)
-
-	isCwndLim := s.wasCwndLim || priorInFlight+s.maxDatagramSize >= cwndBytes
-	if rs.ackedPkts > 0 {
-		s.wasCwndLim = false
-	}
+	s.updateRecovery(ackedPackets, rs.largestLost)
 	if rs.ackedPkts == 0 && rs.losses == 0 {
 		return
 	}
 
 	in := ackIn{
-		nowUs:             nowUs,
-		maxPacingRate:     s.maxPacingRate.Load(),
-		currentPacingRate: s.pacingRate,
-		delivered:         s.sampler.deliveredPkts,
-		priorDelivered:    rs.priorDelivered,
-		rsDelivered:       rs.deliveredPkts,
-		rsDeliveredBytes:  rs.deliveredBytes,
-		rsIntervalUs:      rs.intervalUs,
-		rsRTTUs:           rttUs,
-		rsLosses:          rs.losses,
-		ackedSacked:       rs.ackedPkts,
-		srttUs:            srttUs,
-		mss:               mss,
-		cwnd:              s.cwnd,
-		cwndClamp:         s.cwndClamp,
-		ssthresh:          s.ssthresh,
-		packetsInFlight:   s.bytesToPacketsCeil(inFlight),
-		caState:           s.caState,
-		isAppLimited:      rs.isAppLimited,
-		isCwndLimited:     isCwndLim,
-		isRwndLimited:     false,
+		now: uint32(nowUs), rtt: uint32(max(rttUs, 0)), srtt: srttUs, interval: uint32(max(rs.intervalUs, 0)), mss: mss,
+		delivered: s.sampler.deliveredPkts, prior: rs.priorDelivered, acked: rs.ackedPkts, lost: uint32(rs.losses),
+		sample: rs.deliveredPkts, sampleLost: rs.sampleLost, bytes: rs.deliveredBytes,
+		pace: s.pacerRateBps(), limit: s.maxPacingRate.Load(), flight: s.bytesToPacketsCeil(inFlight),
+		cwnd: s.cwnd, clamp: s.cwndClamp, state: s.caState, limited: rs.isAppLimited, idle: rs.idle,
 	}
-
-	var out ackOut
-	s.core.onAck(&s.params, &in, &out)
+	out := s.core.onAck(&in)
 	s.cwnd = max(out.cwnd, minCwndPkts)
-	s.pacingRate = out.pacingRate
-	if s.core.minRTTUs > 0 {
-		s.minRTTNs.Store(int64(s.core.minRTTUs) * 1000)
+	if out.pace > 0 {
+		s.pacingRate = out.pace
+	}
+	if out.ssthresh > 0 {
+		s.ssthresh = out.ssthresh
+	}
+	if s.core.rtt > 0 {
+		s.minRTTNs.Store(int64(s.core.rtt) * 1000)
 	}
 }
 
-func (s *Sender) updateRecovery(acked []congestion.AckedPacketInfo, largestLost congestion.PacketNumber, mss, srtt uint32) {
+func (s *Sender) updateRecovery(acked []congestion.AckedPacketInfo, largestLost congestion.PacketNumber) {
 	if largestLost > s.endRecoveryAt && s.caState != caLoss {
-		if s.InRecovery() {
-			s.core.onStateChange(caOpen, s.cwnd)
-		}
-		s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srtt, caRecovery)
 		s.caState = caRecovery
-		s.core.onStateChange(s.caState, s.cwnd)
 		s.endRecoveryAt = s.lastSent
-		s.cwnd = min(s.cwnd, s.ssthresh)
 		return
 	}
-	if !s.InRecovery() || (s.caState == caLoss && s.cwnd < s.ssthresh) {
-		return
-	}
-	for _, pkt := range acked {
-		if pkt.PacketNumber > s.endRecoveryAt {
-			s.caState = caOpen
-			s.core.onStateChange(caOpen, s.cwnd)
-			return
+	if s.InRecovery() {
+		for _, pkt := range acked {
+			if pkt.PacketNumber > s.endRecoveryAt {
+				s.caState = caOpen
+				return
+			}
 		}
 	}
 }
@@ -355,8 +320,7 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 	}
 	mss := uint32(max(s.maxDatagramSize, 1))
 	srttUs := s.currentSRTTUs(-1)
-	s.ssthresh = s.core.ssthresh(&s.params, s.cwnd, mss, srttUs, caLoss)
-	s.core.onStateChange(caLoss, s.cwnd)
+	s.core.savedCwnd = s.cwnd
 	s.caState = caLoss
 	s.cwnd = minCwndPkts
 	if s.lastSent != invalidPacketNumber {
@@ -366,7 +330,7 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 	if refRTT == 0 {
 		refRTT = defaultInitRTTUs
 	}
-	s.pacingRate = cwndToRateBps(s.cwnd, mss, refRTT, gainUnit, s.maxPacingRate.Load())
+	s.pacingRate = uint64(s.cwnd) * uint64(mss) * usecPerSec / uint64(refRTT)
 }
 
 func (s *Sender) SetMaxDatagramSize(size congestion.ByteCount) {
@@ -381,7 +345,7 @@ func (s *Sender) SetMaxDatagramSize(size congestion.ByteCount) {
 	s.maxDatagramSize = size
 
 	scalePkts := func(pkts uint32) uint32 {
-		if pkts == 0 || pkts >= infiniteSsthresh {
+		if pkts == 0 {
 			return pkts
 		}
 		scaled := (uint64(pkts)*oldSize + newSize - 1) / newSize
@@ -396,7 +360,7 @@ func (s *Sender) SetMaxDatagramSize(size congestion.ByteCount) {
 }
 
 func (s *Sender) InSlowStart() bool { return s.core.phase == phaseFastStart }
-func (s *Sender) InRecovery() bool  { return s.caState >= caCWR }
+func (s *Sender) InRecovery() bool  { return s.caState >= caRecovery }
 
 func (s *Sender) GetCongestionWindow() congestion.ByteCount {
 	return congestion.ByteCount(max(s.cwnd, minCwndPkts)) * s.maxDatagramSize

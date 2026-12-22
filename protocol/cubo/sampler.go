@@ -15,6 +15,8 @@ const (
 )
 
 type sentPacketState struct {
+	lost           uint32
+	idle           bool
 	present        bool
 	mtuProbe       bool
 	isAppLimited   bool
@@ -160,6 +162,8 @@ func (q *packetQueue) removeUpTo(pn congestion.PacketNumber) {
 }
 
 type rateSample struct {
+	sampleLost     uint32
+	idle           bool
 	priorDelivered uint32
 	deliveredPkts  uint32
 	deliveredBytes uint64
@@ -172,6 +176,7 @@ type rateSample struct {
 }
 
 type rateSampler struct {
+	lost                 uint32
 	queue                packetQueue
 	deliveredPkts        uint32
 	deliveredBytes       uint64
@@ -211,6 +216,7 @@ func (r *rateSampler) onPacketSent(
 		r.deliveredTime = sentTime
 	}
 	r.queue.emplace(pn, sentPacketState{
+		lost: r.lost, idle: priorInFlight == 0 && r.deliveredPkts != 0,
 		mtuProbe:       size > maxDatagramSize,
 		sentTime:       sentTime,
 		firstSentTime:  r.firstSentTime,
@@ -238,6 +244,7 @@ func (r *rateSampler) onCongestionEvent(
 			continue
 		}
 		rs.losses++
+		r.lost++
 		rs.largestLost = max(rs.largestLost, lost.PacketNumber)
 	}
 
@@ -280,6 +287,8 @@ func (r *rateSampler) onCongestionEvent(
 
 	r.firstSentTime = anchor.sentTime
 	rs.priorDelivered = anchor.deliveredPkts
+	rs.sampleLost = r.lost - anchor.lost
+	rs.idle = anchor.idle
 	rs.isAppLimited = anchor.isAppLimited
 
 	if minSampleRTT > 0 {
