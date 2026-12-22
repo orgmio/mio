@@ -16,7 +16,7 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
-	"github.com/orgmio/mio/protocol/cubo"
+	"github.com/orgmio/mio/v2/protocol/cubo"
 )
 
 // QUICSession 表示一条已完成公钥验证与 HTTP/3 /auth 协商的 QUIC 代理会话。

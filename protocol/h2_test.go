@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/orgmio/mio/protocol"
-	"github.com/orgmio/mio/server"
+	"github.com/orgmio/mio/v2/protocol"
+	"github.com/orgmio/mio/v2/server"
 )
 
 func TestH2PoolTCPAndUDPEndToEnd(t *testing.T) {

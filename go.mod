@@ -1,4 +1,4 @@
-module github.com/orgmio/mio
+module github.com/orgmio/mio/v2
 
 go 1.27.5
 

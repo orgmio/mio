@@ -21,8 +21,8 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
-	"github.com/orgmio/mio/protocol"
-	"github.com/orgmio/mio/server"
+	"github.com/orgmio/mio/v2/protocol"
+	"github.com/orgmio/mio/v2/server"
 )
 
 func TestQUICWireAndDatagramFragmentation(t *testing.T) {

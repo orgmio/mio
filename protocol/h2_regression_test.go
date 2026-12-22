@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/orgmio/mio/protocol"
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 type customDialer struct {

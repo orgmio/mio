@@ -16,9 +16,9 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/spf13/cobra"
 
-	mioclient "github.com/orgmio/mio/client"
-	"github.com/orgmio/mio/protocol"
-	mioserver "github.com/orgmio/mio/server"
+	mioclient "github.com/orgmio/mio/v2/client"
+	"github.com/orgmio/mio/v2/protocol"
+	mioserver "github.com/orgmio/mio/v2/server"
 )
 
 func listenQUICAddr(addr string, tlsConf *tls.Config) (*quic.Listener, error) {

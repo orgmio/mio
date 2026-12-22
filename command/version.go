@@ -8,7 +8,7 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"github.com/orgmio/mio/protocol"
+	"github.com/orgmio/mio/v2/protocol"
 
 	"github.com/spf13/cobra"
 )

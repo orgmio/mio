@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/orgmio/mio/protocol"
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 // RouteState 表示 Happy Eyeballs 选路器当前状态。
