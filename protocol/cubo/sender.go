@@ -201,15 +201,24 @@ func (s *Sender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
-	if isRetransmittable && bytesInFlight == 0 && s.core.bw > 0 {
+	// HyNetworks/quic-go 先将本包计入 bytesInFlight 再回调 OnPacketSent，此处还原发包前在途字节数。
+	priorInFlight := bytesInFlight
+	if isRetransmittable {
+		if bytesInFlight >= bytes {
+			priorInFlight = bytesInFlight - bytes
+		} else {
+			priorInFlight = 0
+		}
+	}
+	if isRetransmittable && priorInFlight == 0 && s.core.bw > 0 {
 		s.pacingRate = uint64(s.core.bw) * 64
 	}
 	s.pacer.onPacketSent(sentTime, bytes, s.pacerRateBps())
-	s.sampler.onPacketSent(sentTime, bytesInFlight, packetNumber, bytes, s.maxDatagramSize, isRetransmittable)
+	s.sampler.onPacketSent(sentTime, priorInFlight, packetNumber, bytes, s.maxDatagramSize, isRetransmittable)
 	s.lastSent = packetNumber
 
-	if isRetransmittable && bytesInFlight+bytes < s.GetCongestionWindow() {
-		if bytesInFlight == 0 {
+	if isRetransmittable && priorInFlight+bytes < s.GetCongestionWindow() {
+		if priorInFlight == 0 {
 			s.sampler.markAppLimited()
 		}
 	}

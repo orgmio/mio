@@ -160,8 +160,8 @@ func TestCuboQuicGoCallbacksNoDoubleCount(t *testing.T) {
 	const rtt = 50 * time.Millisecond
 	const pkt = congestion.ByteCount(1200)
 
-	// 先建立基准 RTT 与非零 refreshed 时间戳，复现真实 quic-go 回调顺序。
-	s.OnPacketSent(base, 0, 1, pkt, true)
+	// 先建立基准 RTT 与非零 refreshed 时间戳，复现真实 quic-go 回调顺序（含本包后的 bytesInFlight）。
+	s.OnPacketSent(base, pkt, 1, pkt, true)
 	t1 := base.Add(rtt)
 	s.OnPacketAcked(1, pkt, pkt, t1)
 	s.OnCongestionEventEx(pkt, t1, []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: pkt}}, nil)
@@ -169,7 +169,7 @@ func TestCuboQuicGoCallbacksNoDoubleCount(t *testing.T) {
 	// 发送 4 个包：2 号丢包，3..5 号确认；按 quic-go 顺序先触发旧回调再触发 OnCongestionEventEx。
 	tSend := base.Add(2 * time.Second)
 	for pn := congestion.PacketNumber(2); pn <= 5; pn++ {
-		s.OnPacketSent(tSend, congestion.ByteCount(pn-2)*pkt, pn, pkt, true)
+		s.OnPacketSent(tSend, congestion.ByteCount(pn-1)*pkt, pn, pkt, true)
 	}
 	t2 := tSend.Add(rtt)
 	s.OnCongestionEvent(2, pkt, 4*pkt)
@@ -189,5 +189,35 @@ func TestCuboQuicGoCallbacksNoDoubleCount(t *testing.T) {
 	}
 	if s.core.phase == phaseRefRTT {
 		t.Fatal("旧丢包回调误触发 phaseRefRTT")
+	}
+}
+
+func TestCuboIdleRestartWithPostAddInFlight(t *testing.T) {
+	s := NewSender(1200)
+	base := monotime.Now()
+	const rtt = 50 * time.Millisecond
+	const pkt = congestion.ByteCount(1200)
+
+	// 首次发送（模拟 quic-go 先加 bytes 再回调 OnPacketSent）。
+	s.OnPacketSent(base, pkt, 1, pkt, true)
+	t1 := base.Add(rtt)
+	s.OnCongestionEventEx(pkt, t1, []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: pkt}}, nil)
+
+	// 空闲 5 秒后再起发首包，bytesInFlight == pkt 应被识别为空闲起发。
+	tIdle := t1.Add(5 * time.Second)
+	s.OnPacketSent(tIdle, pkt, 2, pkt, true)
+	if !s.sampler.isAppLimited {
+		t.Fatal("空闲后首包未标记 appLimited")
+	}
+	if s.sampler.deliveredTime != tIdle || s.sampler.firstSentTime != tIdle {
+		t.Fatal("空闲后首包未重置采样器基准时间")
+	}
+	t2 := tIdle.Add(rtt)
+	rs := s.sampler.onCongestionEvent(t2, []congestion.AckedPacketInfo{{PacketNumber: 2, BytesAcked: pkt}}, nil)
+	if !rs.idle {
+		t.Fatal("空闲后首包确认未标记 idle")
+	}
+	if rs.intervalUs > int32((2 * rtt).Microseconds()) {
+		t.Fatalf("空闲时间混入采样间隔 intervalUs=%d", rs.intervalUs)
 	}
 }

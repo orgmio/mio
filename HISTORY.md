@@ -81,4 +81,4 @@ Go 版用统一的低延迟恢复探测替代原先依赖降容前峰值的限�
 
 ## 2026-12-22 14:04:30 UTC+0800
 > 用户实测 MIO 仅 160 Mbps，而 BBR + Hysteria 2 可达 400 Mbps，排查 QUIC 拥塞控制回调。
-`HyNetworks/quic-go` 在 `sent_packet_handler.go` 中即使检测到 `CongestionControlEx`，仍会在 `OnCongestionEventEx` 之前逐包调用 `OnPacketAcked` 和 `OnCongestionEvent`。因此 `protocol/cubo.Sender` 的 `OnPacketAcked` 与 `OnCongestionEvent` 必须保持空实现；若转发到 `OnCongestionEventEx`，会导致确认/丢包双倍计数、`measured != delivered` 使随机丢包与恢复期探测失效，且 `OnCongestionEvent` 传 `eventTime=0` 会引发 `uint32` 时间差下溢误触发 `phaseRefRTT`。
+`HyNetworks/quic-go` 在 `sent_packet_handler.go` 中即使检测到 `CongestionControlEx`，仍会在 `OnCongestionEventEx` 之前逐包调用 `OnPacketAcked` 和 `OnCongestionEvent`，且 `OnPacketSent` 传入的 `bytesInFlight` 已包含当前包大小。因此 `protocol/cubo.Sender` 的 `OnPacketAcked` 与 `OnCongestionEvent` 必须保持空实现，`OnPacketSent` 须对可重传包扣除本包字节数还原 `priorInFlight`；否则会导致确认/丢包双倍计数、`measured != delivered` 使随机丢包与恢复期探测失效、`eventTime=0` 下溢误触发 `phaseRefRTT`，以及空闲后起发无法重置采样器基准时间。

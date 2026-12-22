@@ -153,8 +153,8 @@ func runBottleSim(cfg simConfig) simResult {
 		if !now.Before(nextSendCheckAt) {
 			for s.CanSend(inFlight) && s.HasPacingBudget(now) {
 				pn++
-				s.OnPacketSent(now, inFlight, pn, pktSize, true)
 				inFlight += pktSize
+				s.OnPacketSent(now, inFlight, pn, pktSize, true)
 
 				// 瓶颈链路串行化 + 排队延迟计算。
 				txTime := time.Duration(uint64(pktSize) * uint64(time.Second) / max(bw, 1))

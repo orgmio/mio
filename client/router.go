@@ -464,7 +464,13 @@ func (r *Router) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 		start := r.cfg.Now()
 		conn, err := q.DialTCP(ctx, addr)
 		if err == nil {
-			r.recordStreamSample(q.PathSession, false, r.cfg.Now().Sub(start))
+			// 支持 QualityProvider 的 QUIC 会话由后台健康监测用真实 SRTT 评估链路延迟，
+			// 避免把服务端拨号远端目标站点的耗时误算为 QUIC 链路劣化。
+			var streamRTT time.Duration
+			if _, ok := q.PathSession.(QualityProvider); !ok {
+				streamRTT = r.cfg.Now().Sub(start)
+			}
+			r.recordStreamSample(q.PathSession, false, streamRTT)
 			return conn, nil
 		}
 		if ctx.Err() != nil {
@@ -708,24 +714,28 @@ func (r *Router) maybeStartBackgroundProbe() {
 			return
 		}
 
-		// 恢复滞回校验：从 Broken 恢复时，同时校验探针握手延迟与实时链路丢包/SRTT，避免在临界点来回横跳。
+		// 恢复滞回校验：从 Broken 恢复时，同时校验实时链路丢包与同量纲 RTT，避免在临界点来回横跳。
 		if wasBroken {
 			reject := false
-			if baseRTT > 0 && f.rtt > r.recoverRTTThreshold(baseRTT) {
-				reject = true
-			}
-			if !reject {
-				if qp, ok := f.sess.(QualityProvider); ok {
-					st := qp.LinkStats()
-					if total := st.Acked + st.Lost; total > 0 {
-						if float64(st.Lost)/float64(total) > r.cfg.RecoverLoss {
-							reject = true
-						}
-					}
-					if baseRTT > 0 && st.SRTT > 0 && st.SRTT > r.recoverRTTThreshold(baseRTT) {
+			hasSRTT := false
+			if qp, ok := f.sess.(QualityProvider); ok {
+				st := qp.LinkStats()
+				if total := st.Acked + st.Lost; total > 0 {
+					if float64(st.Lost)/float64(total) > r.cfg.RecoverLoss {
 						reject = true
 					}
 				}
+				if st.SRTT > 0 {
+					hasSRTT = true
+					if baseRTT > 0 && st.SRTT > r.recoverRTTThreshold(baseRTT) {
+						reject = true
+					}
+				}
+			}
+			// 仅在会话未提供真实 1-RTT SRTT 时回退用建连耗时 f.rtt 比较，
+			// 避免真实 DialQUIC（握手 + /auth 至少 2 RTT）永远大于 1.5*MinRTT 导致无法恢复。
+			if !reject && !hasSRTT && baseRTT > 0 && f.rtt > r.recoverRTTThreshold(baseRTT) {
+				reject = true
 			}
 			if reject {
 				_ = f.sess.Close()
