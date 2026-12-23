@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -194,5 +195,116 @@ func TestRouterNetworkMonitorAutoReset(t *testing.T) {
 	}
 	if r.State() != StateInit {
 		t.Fatalf("expected network change to auto-reset state to INIT, got %v", r.State())
+	}
+}
+
+// 回归测试：真实 DialQUIC 耗时含握手与 /auth（>= 2 RTT），只要 SRTT 健康应允许从 QUIC_BROKEN 恢复。
+func TestRouterRecoveryAllowsMultiRTTDialWhenSRTTHealthy(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	tcpPath := &fakePath{name: "tcp"}
+	q1 := &qualityPath{fakePath: fakePath{name: "q1"}}
+	q1.setStats(LinkStats{Acked: 100, Lost: 0, SRTT: 50 * time.Millisecond, MinRTT: 50 * time.Millisecond})
+
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               tcpPath,
+		BaseBackoff:       10 * time.Millisecond,
+		HealthInterval:    time.Hour,
+		DisableNetMonitor: true,
+		Now:               getNow,
+		DialQUIC: func(context.Context) (PathSession, error) {
+			// 模拟 1-RTT 握手 + 1-RTT /auth，总建连耗时 110ms（> 1.5 * 50ms），但真实 SRTT 仅 52ms。
+			advance(110 * time.Millisecond)
+			qp := &qualityPath{fakePath: fakePath{name: "q2"}}
+			qp.setStats(LinkStats{Acked: 20, Lost: 0, SRTT: 52 * time.Millisecond, MinRTT: 50 * time.Millisecond})
+			return qp, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	r.promoteQUIC(q1, 50*time.Millisecond)
+	r.markQUICBroken()
+	advance(20 * time.Millisecond)
+
+	c, err := r.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for r.State() != StateQUICActive && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if r.State() != StateQUICActive {
+		t.Fatalf("healthy SRTT probe should recover from QUIC_BROKEN even when DialQUIC takes >1.5*MinRTT, got %v", r.State())
+	}
+}
+
+// 回归测试：支持 QualityProvider 的 QUIC 会话上，远端目标站点建连慢不应误触发 QUIC 软降级。
+func TestRouterSlowTargetDialDoesNotDegradeQualityQUIC(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	q := &qualityPath{fakePath: fakePath{
+		name: "q",
+		onDial: func(context.Context, string) (net.Conn, error) {
+			advance(250 * time.Millisecond) // 远端目标建连耗时 250ms（远大于 3 * 30ms）
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	}}
+	q.setStats(LinkStats{Acked: 100, Lost: 0, SRTT: 30 * time.Millisecond, MinRTT: 30 * time.Millisecond})
+
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               &fakePath{name: "tcp"},
+		WindowSize:        4,
+		DegradeWindows:    2,
+		HealthInterval:    time.Hour,
+		DisableNetMonitor: true,
+		Now:               getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	r.promoteQUIC(q, 30*time.Millisecond)
+	for range 12 {
+		c, err := r.DialTCP(context.Background(), "slow-origin.example:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+	}
+	if r.State() != StateQUICActive {
+		t.Fatalf("slow remote target dial should not degrade healthy QUIC link, got %v", r.State())
 	}
 }

@@ -66,3 +66,23 @@ QUIC 依赖使用 `github.com/apernet/quic-go`（通过 `replace` 指向 `github
 ## 2026-12-21 20:58:00 UTC+0800
 > 用户确认 QUIC 的 Cubo 对齐 libcubo v1.0.0，同时保留 MIO 对随机丢包的判定。
 上游标签对应 2fd534c。直接移植在 400 Mbps、180 ms RTT、5% 随机丢包模拟中提前退出快速启动，五轮吞吐均从 399.8 降至 202.1 Mbps，已回滚该方案。MIO 适配版保留 QUIC 无 RTT 样本时的 60 ms 起始估计和原有限速判定阈值，仅在判定进入拥塞恢复时限制恢复探测增益。同步上游时须重测长 RTT 随机丢包与带宽骤降恢复。
+
+## 2026-12-22 13:13:51 UTC+0800
+> 用户要求直接移植 libcubo v2 到 Go QUIC 用户态，保留弱网回归失败的版本供实际测试。
+本次按用户明确要求保留基于 62013c5 的实验版，不沿用 v1 的随机丢包特判。原 TestCuboSimReport 在 180 ms RTT、5% 丢包下从 399.8 降至 38.7 Mbps。模拟器是否有误尚未确认，本次保留不代表性能验收通过，也不改变后续回滚规则。
+
+## 2026-12-22 13:37:24 UTC+0800
+> 用户调整 MIO 性能验证分工，取代此前的性能回滚规则。
+AI 默认只做一次相关的轻量用户态模拟，真实环境由用户测速。即使模拟显示大幅退化，也保留改动并如实报告，未经用户明确要求不得因性能结果回滚。
+
+## 2026-12-22 13:45:55 UTC+0800
+> 用户要求将 libcubo v2.0.1（2bcdbbd）的恢复期探测同步到 MIO。
+Go 版用统一的低延迟恢复探测替代原先依赖降容前峰值的限制。持续 Recovery 逐轮回放与 C 版末轮均为 380 Mbps。QUIC 逐包模拟在 180 ms、5% 丢包下为 231.6 Mbps，仍低于 320 Mbps，保留改动供实测。两种测试的结果不能混用。
+
+## 2026-12-22 14:04:30 UTC+0800
+> 用户实测 MIO 仅 160 Mbps，而 BBR + Hysteria 2 可达 400 Mbps，排查 QUIC 拥塞控制回调。
+`HyNetworks/quic-go` 在 `sent_packet_handler.go` 中即使检测到 `CongestionControlEx`，仍会在 `OnCongestionEventEx` 之前逐包调用 `OnPacketAcked` 和 `OnCongestionEvent`，且 `OnPacketSent` 传入的 `bytesInFlight` 已包含当前包大小。因此 `protocol/cubo.Sender` 的 `OnPacketAcked` 与 `OnCongestionEvent` 必须保持空实现，`OnPacketSent` 须对可重传包扣除本包字节数还原 `priorInFlight`；否则会导致确认/丢包双倍计数、`measured != delivered` 使随机丢包与恢复期探测失效、`eventTime=0` 下溢误触发 `phaseRefRTT`，以及空闲后起发无法重置采样器基准时间。
+
+## 2026-12-22 14:35:00 UTC+0800
+> 用户明确 MIO 的版本号进位规则。
+MIO 版本号严格采用“满 10 进 1”的十进制进位风格（例如 `v2.0.9` 之后直接是 `v2.1.0`，从不使用 `v2.0.10` 这类两位数段）。后续建议或修改版本号时必须遵守该规则。

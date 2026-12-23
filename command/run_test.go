@@ -19,7 +19,7 @@ import (
 
 	"github.com/apernet/quic-go"
 
-	"github.com/orgmio/mio/protocol"
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 func TestLogHandlerFormatting(t *testing.T) {

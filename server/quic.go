@@ -20,8 +20,8 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
-	"github.com/orgmio/mio/protocol"
-	"github.com/orgmio/mio/protocol/cubo"
+	"github.com/orgmio/mio/v2/protocol"
+	"github.com/orgmio/mio/v2/protocol/cubo"
 )
 
 const (

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"time"
 )
 
@@ -44,7 +45,13 @@ func racePath[T io.Closer](ctx context.Context, r *Router, open func(context.Con
 			case <-race.Done():
 				return
 			case <-f.done:
-				p, res.err = f.sess, f.err
+				if f.err != nil {
+					res.err = f.err
+				} else if q := r.acquireQUIC(f.sess); q != nil {
+					p = q
+				} else {
+					res.err = net.ErrClosed
+				}
 			}
 		}
 		if res.err == nil {

@@ -3,68 +3,17 @@ package protocol_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"io"
-	"math/big"
 	"net"
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/orgmio/mio/protocol"
-	"github.com/orgmio/mio/server"
+	"github.com/orgmio/mio/v2/protocol"
+	"github.com/orgmio/mio/v2/server"
 )
-
-func startTestCamoTLS(t testing.TB) (addr string, closeFn func()) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				tc := conn.(*tls.Conn)
-				_ = tc.Handshake()
-				_, _ = io.Copy(io.Discard, tc)
-			}(c)
-		}
-	}()
-	return ln.Addr().String(), func() { _ = ln.Close() }
-}
 
 func TestH2PoolTCPAndUDPEndToEnd(t *testing.T) {
 	// 启动回声 TCP 目标与 UDP 目标

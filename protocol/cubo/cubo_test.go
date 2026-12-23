@@ -9,19 +9,18 @@ import (
 )
 
 func TestMinmaxWindow(t *testing.T) {
-	var m minmax
-	if got := m.reset(0, 100); got != 100 {
-		t.Fatalf("reset = %d, want 100", got)
+	var c coreState
+	c.remember(100)
+	c.remember(90)
+	for range 14 {
+		c.remember(80)
 	}
-	if got := m.runningMax(10, 3, 80); got != 100 {
-		t.Fatalf("round 3 = %d, want 100", got)
+	if c.bw != 100 {
+		t.Fatal(c.bw)
 	}
-	if got := m.runningMax(10, 6, 90); got != 100 {
-		t.Fatalf("round 6 = %d, want 100", got)
-	}
-	// 超过 10 轮窗口后旧峰值 100 应过期，切换为窗口内次大值 90。
-	if got := m.runningMax(10, 11, 70); got != 90 {
-		t.Fatalf("round 11 = %d, want 90", got)
+	c.remember(70)
+	if c.bw != 90 {
+		t.Fatal(c.bw)
 	}
 }
 
@@ -54,7 +53,7 @@ func TestCuboFastStartAndProbeCycle(t *testing.T) {
 		_ = round
 	}
 
-	if s.core.maxBW.get() == 0 {
+	if s.core.bw == 0 {
 		t.Fatal("expected non-zero estimated bandwidth")
 	}
 	if s.GetCongestionWindow() < congestion.ByteCount(minCwndPkts)*pktSize {
@@ -63,60 +62,26 @@ func TestCuboFastStartAndProbeCycle(t *testing.T) {
 }
 
 func TestCuboRecoverySsthreshNoStaleSlam(t *testing.T) {
-	// 对应 libcubo 坑 1：非降容恢复态下不得用早期陈旧 savedCwnd 砸穿已增长的 cwnd。
-	p := defaultParams()
-	var c coreState
-	c.init(&p, usecPerSec, 100_000, 20, 1200, 0)
-	c.maxBW.reset(1, 200_000) // ~100 Mbps
-	c.phase = phaseActiveProbe
-	c.savedCwnd = 20
-
-	// 轻微排队（srtt = 120ms > 100ms * 7/6）但当前 cwnd 已涨到 1200，不得跌回 18。
-	ss := c.ssthresh(&p, 1200, 1200, 120_000, caRecovery)
-	if ss < 900 {
-		t.Fatalf("ssthresh slammed to %d from cwnd 1200 (stale savedCwnd bug)", ss)
+	c := coreState{phase: phaseActiveProbe, step: 1, rtt: 100000, savedCwnd: 20}
+	out := c.output(&ackIn{state: caRecovery, cwnd: 1200, srtt: 120000, mss: 1200}, 1067, 200000, false)
+	if out.cwnd < 1200 || out.ssthresh != 0 {
+		t.Fatalf("恢复时窗口异常 %+v", out)
 	}
 }
 
 func TestCuboRestrictedNoSelfLock(t *testing.T) {
-	// 对应 libcubo 坑 2：CUBO_RESTRICTED 自限速造成的低交付回波不得触发新一轮 shrinkBW 降容。
-	p := defaultParams()
-	var c coreState
-	c.init(&p, usecPerSec, 50_000, 100, 1200, 0)
-	c.phase = phaseActiveProbe
-	c.maxBW.reset(1, 100_000)
-	c.rateCapped = 2
-	c.roundBWHi = 60_000 // < 0.74 * bw，但因 rateCapped 生效
-	c.samples = 20
-	c.elevated = 20
-	c.roundDelivered = 50
-
-	in := ackIn{nowUs: usecPerSec + 50_000, mss: 1200, caState: caOpen}
-	c.finishRound(&in)
-	if c.shrinkBW != 0 {
-		t.Fatalf("self-capped round falsely triggered shrinkBW=%d", c.shrinkBW)
+	c := coreState{bw: 100000, round: round{peak: 60000, echo: true, delivered: 50, high: 50, measured: 50}}
+	c.finish(&ackIn{})
+	if c.suspect != 0 || c.bw != 100000 {
+		t.Fatalf("自限速触发降容 %+v", c)
 	}
 }
 
 func TestCuboSparseLossRefillNoDeadzone(t *testing.T) {
-	// 对应 libcubo 坑 3：轻微 RTT 偏移（+5%~+10%）与稀疏丢包下 refillGain 应保持激活（非 0）。
-	p := defaultParams()
-	var c coreState
-	c.init(&p, usecPerSec, 100_000, 200, 1200, 0)
-	c.phase = phaseActiveProbe
-	c.maxBW.reset(1, 100_000)
-	c.lossy = 1
-	c.roundLosses = 1
-
-	in := ackIn{
-		caState:     caRecovery,
-		ackedSacked: 10,
-		srttUs:      108_000, // +8%
-		rsRTTUs:     108_000,
-	}
-	gain := c.refillGain(&in, 200)
-	if gain == 0 {
-		t.Fatal("expected non-zero refillGain under sparse loss and +8% RTT shift")
+	c := coreState{phase: phaseActiveProbe, step: 1, rtt: 100000, bw: 100000}
+	a := ackIn{state: caRecovery, acked: 10, rtt: 108000, interval: 108000, mss: 1200, bytes: 12000, sample: 10, sampleLost: 1, lost: 1, pace: 6400000}
+	if got := c.sampleRate(&a); got != deliveryRate(13200, 108000) {
+		t.Fatal(got)
 	}
 }
 
@@ -163,5 +128,96 @@ func BenchmarkCuboOnCongestionEventEx(b *testing.B) {
 			ReceivedTime: now.Add(40 * time.Millisecond),
 		}
 		s.OnCongestionEventEx(pktSize*17, now.Add(40*time.Millisecond), acked, nil)
+	}
+}
+
+func TestSampleLossWindow(t *testing.T) {
+	r := newRateSampler()
+	r.lost = u32Max
+	now := monotime.Now()
+	for pn := congestion.PacketNumber(1); pn <= 3; pn++ {
+		r.onPacketSent(now, 1200, pn, 1200, 1200, true)
+	}
+	r.onCongestionEvent(now.Add(time.Millisecond), nil, []congestion.LostPacketInfo{{PacketNumber: 1}})
+	rs := r.onCongestionEvent(now.Add(2*time.Millisecond), []congestion.AckedPacketInfo{{PacketNumber: 3}}, []congestion.LostPacketInfo{{PacketNumber: 2}})
+	if rs.losses != 1 || rs.sampleLost != 2 {
+		t.Fatalf("本次丢包 %d，区间丢包 %d", rs.losses, rs.sampleLost)
+	}
+}
+
+func TestCuboRoundBoundary(t *testing.T) {
+	c := coreState{step: 1, next: u32Max, rtt: 100000, round: round{peak: 1000, delivered: 5}}
+	a := ackIn{now: 100000, prior: 0, delivered: 2, acked: 2, lost: 1, mss: 1200, cwnd: 32}
+	c.onAck(&a)
+	if c.bw != 1000 || c.delivered != 2 || c.lost != 1 || c.next != 2 {
+		t.Fatalf("交付序号回绕后轮次错误 %+v", c)
+	}
+}
+
+func TestCuboQuicGoCallbacksNoDoubleCount(t *testing.T) {
+	s := NewSender(1200)
+	base := monotime.Now()
+	const rtt = 50 * time.Millisecond
+	const pkt = congestion.ByteCount(1200)
+
+	// 先建立基准 RTT 与非零 refreshed 时间戳，复现真实 quic-go 回调顺序（含本包后的 bytesInFlight）。
+	s.OnPacketSent(base, pkt, 1, pkt, true)
+	t1 := base.Add(rtt)
+	s.OnPacketAcked(1, pkt, pkt, t1)
+	s.OnCongestionEventEx(pkt, t1, []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: pkt}}, nil)
+
+	// 发送 4 个包：2 号丢包，3..5 号确认；按 quic-go 顺序先触发旧回调再触发 OnCongestionEventEx。
+	tSend := base.Add(2 * time.Second)
+	for pn := congestion.PacketNumber(2); pn <= 5; pn++ {
+		s.OnPacketSent(tSend, congestion.ByteCount(pn-1)*pkt, pn, pkt, true)
+	}
+	t2 := tSend.Add(rtt)
+	s.OnCongestionEvent(2, pkt, 4*pkt)
+	acked := make([]congestion.AckedPacketInfo, 0, 3)
+	for pn := congestion.PacketNumber(3); pn <= 5; pn++ {
+		s.OnPacketAcked(pn, pkt, 4*pkt, t2)
+		acked = append(acked, congestion.AckedPacketInfo{PacketNumber: pn, BytesAcked: pkt})
+	}
+	s.OnCongestionEventEx(4*pkt, t2, acked, []congestion.LostPacketInfo{{PacketNumber: 2, BytesLost: pkt}})
+
+	st := s.Stats()
+	if st.Acked != 4 || st.Lost != 1 {
+		t.Fatalf("统计异常 acked=%d lost=%d，期望 4/1", st.Acked, st.Lost)
+	}
+	if s.core.measured != s.core.delivered {
+		t.Fatalf("测得包数与交付包数不一致 measured=%d delivered=%d", s.core.measured, s.core.delivered)
+	}
+	if s.core.phase == phaseRefRTT {
+		t.Fatal("旧丢包回调误触发 phaseRefRTT")
+	}
+}
+
+func TestCuboIdleRestartWithPostAddInFlight(t *testing.T) {
+	s := NewSender(1200)
+	base := monotime.Now()
+	const rtt = 50 * time.Millisecond
+	const pkt = congestion.ByteCount(1200)
+
+	// 首次发送（模拟 quic-go 先加 bytes 再回调 OnPacketSent）。
+	s.OnPacketSent(base, pkt, 1, pkt, true)
+	t1 := base.Add(rtt)
+	s.OnCongestionEventEx(pkt, t1, []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: pkt}}, nil)
+
+	// 空闲 5 秒后再起发首包，bytesInFlight == pkt 应被识别为空闲起发。
+	tIdle := t1.Add(5 * time.Second)
+	s.OnPacketSent(tIdle, pkt, 2, pkt, true)
+	if !s.sampler.isAppLimited {
+		t.Fatal("空闲后首包未标记 appLimited")
+	}
+	if s.sampler.deliveredTime != tIdle || s.sampler.firstSentTime != tIdle {
+		t.Fatal("空闲后首包未重置采样器基准时间")
+	}
+	t2 := tIdle.Add(rtt)
+	rs := s.sampler.onCongestionEvent(t2, []congestion.AckedPacketInfo{{PacketNumber: 2, BytesAcked: pkt}}, nil)
+	if !rs.idle {
+		t.Fatal("空闲后首包确认未标记 idle")
+	}
+	if rs.intervalUs > int32((2 * rtt).Microseconds()) {
+		t.Fatalf("空闲时间混入采样间隔 intervalUs=%d", rs.intervalUs)
 	}
 }
