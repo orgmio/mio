@@ -33,9 +33,11 @@ type ackIn struct {
 	now, rtt, srtt, interval, mss                     uint32
 	delivered, prior, acked, lost, sample, sampleLost uint32
 	bytes, pace, limit                                uint64
+	totalBytes                                        uint64
 	flight, cwnd, clamp                               uint32
 	state                                             caState
 	limited, idle                                     bool
+	pressure                                          uint8
 }
 
 type ackOut struct {
@@ -47,6 +49,7 @@ type round struct {
 	delivered, lost, high, measured uint32
 	raw, peak                       uint32
 	limited, echo, aboveLow, noLift bool
+	pressure                        uint8
 }
 
 type feedback struct {
@@ -63,7 +66,10 @@ type coreState struct {
 	step, streak, stall, samples, backoff            uint8
 	low, soft, slow, refresh, tried, cut             bool
 	round
-	prev feedback
+	prev    feedback
+	restart bool
+	queued  uint8
+	start   startup
 }
 
 func sat(v uint64) uint32 { return uint32(min(v, uint64(u32Max))) }
@@ -176,7 +182,7 @@ func (c *coreState) finish(a *ackIn) {
 	} else {
 		c.streak = 0
 	}
-	if f.shallow || valid && f.high && p*10 < b*7 {
+	if c.phase != phaseFastStart && (f.shallow || valid && f.high && p*10 < b*7) {
 		if c.suspect > 0 {
 			clear(c.history[:])
 			c.bw = 0
@@ -203,11 +209,23 @@ func (c *coreState) finish(a *ackIn) {
 	if uint64(c.bw) > b && uint64(c.bw)*20 >= b*21 {
 		c.backoff = 0
 	}
-	if valid && c.phase == phaseFastStart {
-		if uint64(c.bw)*5 >= uint64(c.baseline)*6 {
-			c.baseline, c.stall = c.bw, 0
+	// 整轮发送都有余量才允许重新起速，排空和拥塞降速不算应用空闲。
+	if d > 0 && c.pressure == 0 && l == 0 && !f.high && !c.echo && a.state == caOpen &&
+		c.canRestart() {
+		c.restart = true
+	}
+	if c.phase == phaseFastStart && d > 0 {
+		if c.rtt > 0 && uint64(a.srtt)*2 > uint64(c.rtt)*3 {
+			c.queued = min(2, c.queued+1)
 		} else {
-			c.stall = min(6, c.stall+1)
+			c.queued = 0
+		}
+		if valid && raw > 0 {
+			if raw*10 >= uint64(c.baseline)*11 {
+				c.baseline, c.stall = c.raw, 0
+			} else {
+				c.stall = min(3, c.stall+1)
+			}
 		}
 	}
 	c.prev, c.round = f, round{}
@@ -225,6 +243,7 @@ func liftedRTT(r, base uint64) bool {
 }
 
 func (c *coreState) sampleRate(a *ackIn) uint32 {
+	c.pressure = min(2, c.pressure+a.pressure)
 	c.limited = c.limited || a.limited || a.idle
 	c.echo = c.echo || c.phase == phaseDrain || c.phase == phaseRefRTT || c.refresh
 	if a.acked > 65535-c.delivered || a.lost > 65535-c.lost {
@@ -305,6 +324,13 @@ func (c *coreState) probeGain() uint32 {
 
 func (c *coreState) enter(now uint32, p phase, slow bool) {
 	c.phase, c.since, c.slow, c.refresh = p, now, slow, false
+	if p != phaseDrain || slow {
+		c.start = startup{}
+	}
+	if p == phaseFastStart {
+		c.restart = false
+		c.baseline, c.stall, c.queued, c.backoff, c.step = 0, 0, 0, 0, 1
+	}
 	if p == phaseActiveProbe {
 		c.baseline = max(c.bw, c.peak)
 		c.rawBase = max(c.rawBase, c.raw)
@@ -327,7 +353,18 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.enter(now, phaseDrain, true)
 		}
 		return
-	case boundary && (f.down || f.shallow):
+	case c.phase == phaseFastStart:
+		if c.start.observe(a, c.rtt) {
+			c.enter(now, phaseDrain, false)
+		} else if c.stall >= 3 || c.queued >= 2 {
+			if a.flight <= bdp {
+				c.enter(now, phaseCruise, false)
+			} else {
+				c.enter(now, phaseDrain, true)
+			}
+		}
+		return
+	case boundary && c.phase != phaseDrain && (f.down || f.shallow):
 		if f.down {
 			c.step = 1
 		}
@@ -341,12 +378,11 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 		return
 	}
 	switch c.phase {
-	case phaseFastStart:
-		if c.stall >= 5 || c.stall >= 2 && f.high || f.persist {
-			c.enter(now, phaseDrain, true)
-		}
 	case phaseDrain:
-		if uint64(a.flight)*20 <= uint64(bdp)*21 || c.slow && t*2 >= r*3 || !c.slow && t >= r {
+		// 接收窗口耗尽也会压低在途量，提前结束排空还需确认延迟已回落。
+		drained := a.acked > 0 && a.rtt > 0 && uint64(a.flight)*20 <= uint64(bdp)*21 &&
+			!liftedRTT(uint64(max(a.rtt, a.srtt)), r)
+		if drained || c.slow && t*2 >= r*3 || !c.slow && t >= r {
 			c.enter(now, phaseCruise, c.slow)
 		}
 	case phaseCruise:
@@ -375,6 +411,11 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.enter(now, phaseActiveProbe, false)
 		}
 	case phaseActiveProbe:
+		if c.start.observe(a, c.rtt) {
+			c.step = 1
+			c.enter(now, phaseDrain, false)
+			return
+		}
 		severeQueue := a.rtt > 0 && uint64(a.rtt) > r+max(30000, r/2) &&
 			c.measured > 0 && 2*c.high > c.measured
 		if boundary && f.persist || severeQueue {
@@ -440,6 +481,11 @@ func (c *coreState) onAck(a *ackIn) ackOut {
 		c.next = a.delivered
 	}
 	v := c.sampleRate(a)
+	if c.restart && c.canRestart() && c.pressure >= 2 && a.acked > 0 && !a.idle && !a.limited &&
+		a.state < caCWR &&
+		(c.rtt == 0 || uint64(a.srtt)*2 <= uint64(c.rtt)*3) {
+		c.enter(a.now, phaseFastStart, false)
+	}
 	b := max(c.bw, c.peak, v)
 	bdp := packets(b, c.rtt, a.mss)
 	probe := a.state == caRecovery && !c.recoveryCongested(a) && !c.limited && !c.refresh
@@ -454,11 +500,18 @@ func (c *coreState) output(a *ackIn, bdp, b uint32, probe bool) ackOut {
 	g, w := uint32(256), sat(uint64(bdp)*4)
 	switch c.phase {
 	case phaseFastStart:
-		g, w = startupGain, sat(uint64(bdp)*9/2)
+		g, w = c.start.gain(a.flight, bdp), sat(uint64(bdp)*9/2)
+		if g < startupGain {
+			w = sat(uint64(bdp) * uint64(g) >> 8)
+		}
 	case phaseDrain:
 		g, w = 210, sat(uint64(bdp)*3/2)
 		if c.slow {
 			g = 166
+		} else if c.start.excess == excessWindows {
+			// 轻排空只略低于近期交付量，不让历史峰值继续推高发送速率。
+			g = 240
+			b = min(b, c.start.rate)
 		}
 	case phaseCruise:
 		if c.refresh {
@@ -471,10 +524,18 @@ func (c *coreState) output(a *ackIn, bdp, b uint32, probe bool) ackOut {
 	case phaseRefRTT:
 		g, w = 218, max(16, bdp/4)
 	}
+	fast := c.phase == phaseFastStart
+	braking := fast && (g < startupGain || severe)
 	if a.idle && g > 256 {
 		g = 256
 	}
-	if a.state == caRecovery && !probe {
+	if fast {
+		if severe {
+			g = 256
+		} else if !braking {
+			w = max(w, a.cwnd)
+		}
+	} else if a.state == caRecovery && !probe {
 		g = min(g, 256)
 	} else if c.prev.moderate && g > 256 {
 		g = 256
@@ -483,6 +544,14 @@ func (c *coreState) output(a *ackIn, bdp, b uint32, probe bool) ackOut {
 		b = deliveryRate(uint64(a.cwnd)*uint64(min(65535, a.mss)), c.rtt)
 	}
 	out := ackOut{pace: uint64(b) * uint64(g) / 4, cwnd: max(4, w)}
+	if fast && !braking {
+		if !a.idle && !a.limited {
+			out.pace = max(out.pace, a.pace)
+		} else if a.state == caOpen && !liftedRTT(uint64(a.srtt), r) {
+			// 小请求的交付速率不能代表链路容量，最多保留初始窗口对应的启动节奏。
+			out.pace = max(out.pace, min(a.pace, initialRate(a.mss, c.rtt)))
+		}
+	}
 	if !severe && a.state == caOpen {
 		c.savedCwnd, c.cut = 0, false
 	} else if c.savedCwnd == 0 {
@@ -498,8 +567,13 @@ func (c *coreState) output(a *ackIn, bdp, b uint32, probe bool) ackOut {
 	if a.idle {
 		out.cwnd = min(out.cwnd, a.cwnd)
 	}
-	if protect || c.lowLoss() && !severe && !a.idle && c.phase != phaseRefRTT {
+	if !braking && c.phase != phaseDrain && (protect || c.lowLoss() && !severe && !a.idle && c.phase != phaseRefRTT) {
 		out.cwnd = max(out.cwnd, a.cwnd)
+	}
+	if fast {
+		c.start.budget(&out, b, c.rtt, a.mss)
+	} else if c.phase == phaseActiveProbe && c.start.ceiling > 0 {
+		out.pace = min(out.pace, c.start.ceiling)
 	}
 	if a.clamp > 0 {
 		out.cwnd = min(out.cwnd, a.clamp)

@@ -342,7 +342,7 @@ func (r *Router) runHealthMonitor() {
 	defer ticker.Stop()
 
 	var tracked PathSession
-	var prevAck, prevLost uint64
+	var prev LinkStats
 	for {
 		select {
 		case <-r.ctx.Done():
@@ -366,48 +366,36 @@ func (r *Router) runHealthMonitor() {
 				continue
 			}
 			st := qp.LinkStats()
-			if q != tracked {
-				tracked = q
-				prevAck, prevLost = st.Acked, st.Lost
-				if st.MinRTT > 0 {
-					r.mu.Lock()
-					if r.baselineRTT == 0 || st.MinRTT < r.baselineRTT {
-						r.baselineRTT = st.MinRTT
-					}
-					r.mu.Unlock()
-				}
-				continue
-			}
-			var dAck, dLost uint64
-			if st.Acked >= prevAck {
-				dAck = st.Acked - prevAck
-			}
-			if st.Lost >= prevLost {
-				dLost = st.Lost - prevLost
-			}
-			prevAck, prevLost = st.Acked, st.Lost
-
-			if st.MinRTT > 0 {
-				r.mu.Lock()
-				if r.baselineRTT == 0 || st.MinRTT < r.baselineRTT {
-					r.baselineRTT = st.MinRTT
-				}
-				r.mu.Unlock()
-			}
-			total := dAck + dLost
-			if total >= r.cfg.MinQualitySamples {
-				lossRate := float64(dLost) / float64(total)
-				r.reportQuality(q, lossRate, st.SRTT)
-			} else if st.SRTT > 0 {
-				// 流量稀疏时若 SRTT 显著恶化，也上报 RTT（丢包率置 0）。
-				r.mu.Lock()
-				base := r.baselineRTT
-				r.mu.Unlock()
-				if base > 0 && st.SRTT >= r.degradeRTTThreshold(base) {
-					r.reportQuality(q, 0, st.SRTT)
-				}
-			}
+			r.sampleLink(q, st, prev, q != tracked)
+			tracked, prev = q, st
 		}
+	}
+}
+
+func (r *Router) sampleLink(q PathSession, st, prev LinkStats, first bool) {
+	r.mu.Lock()
+	if r.closed || r.state != StateQUICActive || q != r.quic {
+		r.mu.Unlock()
+		return
+	}
+	if st.MinRTT > 0 && (r.baselineRTT == 0 || st.MinRTT < r.baselineRTT) {
+		r.baselineRTT = st.MinRTT
+	}
+	base := r.baselineRTT
+	r.mu.Unlock()
+
+	if first || st.Acked < prev.Acked || st.Lost < prev.Lost {
+		return
+	}
+	acked, lost := st.Acked-prev.Acked, st.Lost-prev.Lost
+	// 只有新确认才提供新的 RTT 样本，不能用同一次尖峰重复触发降级。
+	if acked == 0 {
+		st.SRTT = 0
+	}
+	if total := acked + lost; total >= r.cfg.MinQualitySamples && total > 0 {
+		r.reportQuality(q, float64(lost)/float64(total), st.SRTT)
+	} else if base > 0 && st.SRTT >= r.degradeRTTThreshold(base) {
+		r.reportQuality(q, 0, st.SRTT)
 	}
 }
 

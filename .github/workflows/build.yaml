@@ -94,11 +94,13 @@ jobs:
         uses: softprops/action-gh-release@master
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
-          #prerelease: true
+          prerelease: true
           files: mio-${{ matrix.dickname }}
           body: |
             # 📝 更新日志
-            - 修复和改进。
+            - 修复和改进
+            - 修复了窗口无法自动调整的问题
+            - 重构的cubo算法现在带宽利用率更高
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

@@ -39,6 +39,11 @@ func (r *simRTTStats) UpdateRTT(sendDelta, _ time.Duration) {
 }
 
 type simConfig struct {
+	pktSize        congestion.ByteCount
+	warmupBps      uint64 // 测量前应用供给速率（字节/秒），0 表示不限
+	lossAfterQueue bool
+	onDeparture    func(time.Duration)
+
 	bwBps       func(elapsed time.Duration) uint64
 	baseRTT     time.Duration
 	lossRate    float64
@@ -65,7 +70,10 @@ type simPacket struct {
 }
 
 func runBottleSim(cfg simConfig) simResult {
-	const pktSize = congestion.ByteCount(1280)
+	pktSize := cfg.pktSize
+	if pktSize == 0 {
+		pktSize = 1280
+	}
 	s := NewSender(pktSize)
 	rttStats := &simRTTStats{}
 	s.SetRTTStatsProvider(rttStats)
@@ -152,6 +160,10 @@ func runBottleSim(cfg simConfig) simResult {
 		// 2. 在当前时刻尽量发送（受 cwnd 与 pacer 双重限制）。
 		if !now.Before(nextSendCheckAt) {
 			for s.CanSend(inFlight) && s.HasPacingBudget(now) {
+				if now.Before(measureStart) && cfg.warmupBps > 0 &&
+					uint64(pn+1)*uint64(pktSize) > uint64(elapsed)*cfg.warmupBps/uint64(time.Second) {
+					break
+				}
 				pn++
 				inFlight += pktSize
 				s.OnPacketSent(now, inFlight, pn, pktSize, true)
@@ -169,23 +181,27 @@ func runBottleSim(cfg simConfig) simResult {
 						dropped = true
 					}
 				}
-				if !dropped && elapsed >= cfg.lossFrom && cfg.lossRate > 0 && rng.Float64() < cfg.lossRate {
-					dropped = true
-				}
+				randomLoss := !dropped && elapsed >= cfg.lossFrom && cfg.lossRate > 0 && rng.Float64() < cfg.lossRate
 				var ackTime monotime.Time
-				if !dropped {
+				if !dropped && (!randomLoss || cfg.lossAfterQueue) {
 					queueFreeAt = queueFreeAt.Add(txTime)
 					if newQ := queueFreeAt.Sub(now); newQ > peakQueue {
 						peakQueue = newQ
 					}
+				}
+				if !dropped && !randomLoss {
 					ackTime = queueFreeAt.Add(cfg.baseRTT)
+					// 按离开瓶颈的时间统计，排除预热包和模拟结束后才出队的包。
+					if cfg.onDeparture != nil && !now.Before(measureStart) && queueFreeAt.Before(end) {
+						cfg.onDeparture(queueFreeAt.Sub(measureStart))
+					}
 				}
 				inFlightList = append(inFlightList, simPacket{
 					pn:       pn,
 					size:     pktSize,
 					sentTime: now,
 					ackTime:  ackTime,
-					dropped:  dropped,
+					dropped:  dropped || randomLoss,
 				})
 			}
 			if t := s.TimeUntilSend(inFlight); t.After(now) {
@@ -204,6 +220,34 @@ func runBottleSim(cfg simConfig) simResult {
 		peakQueueMs: float64(peakQueue.Microseconds()) / 1000.0,
 		ackedPkts:   totalAcked,
 		lostPkts:    totalLost,
+	}
+}
+
+func TestMultiplexedSpeedtestRamp(t *testing.T) {
+	const rtt = 160 * time.Millisecond
+	const warmup = 10 * rtt
+	const size = 1250
+	var delivered [12]int
+	res := runBottleSim(simConfig{
+		pktSize: size, baseRTT: rtt, seed: 42,
+		bwBps:     func(time.Duration) uint64 { return 380_000_000 / 8 },
+		warmupBps: 5_000_000 / 8, measureFrom: warmup, duration: warmup + time.Duration(len(delivered))*rtt,
+		lossFrom: warmup, lossRate: 0.02, lossAfterQueue: true,
+		onDeparture: func(elapsed time.Duration) { delivered[elapsed/rtt]++ },
+	})
+	first90 := 0
+	for i, packets := range delivered {
+		t.Logf("第 %d RTT 成功出队 %.2f Mbps", i+1, float64(packets*size*8)/rtt.Seconds()/1e6)
+		if first90 == 0 && packets >= 5360 {
+			first90 = i + 1
+		}
+	}
+	t.Logf("峰值排队 %.1f ms，检测到丢包 %d 个", res.peakQueueMs, res.lostPkts)
+	if first90 == 0 {
+		t.Fatal("复用长连接在 12 RTT 内未达到每轮 5360 包")
+	}
+	if first90 > 9 {
+		t.Fatalf("复用长连接起速过慢 first90=%d RTT", first90)
 	}
 }
 

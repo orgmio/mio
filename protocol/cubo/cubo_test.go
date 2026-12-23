@@ -94,8 +94,8 @@ func TestCuboMaxPacingRateAndSamplerReclaim(t *testing.T) {
 
 	// 验证丢包回收不会钉死环形队列头部，且 MTU 探针丢包不计入拥塞丢包。
 	now := monotime.Now()
-	s.sampler.onPacketSent(now, 0, 1, 1200, 1200, true)
-	s.sampler.onPacketSent(now.Add(time.Millisecond), 1200, 2, 1450, 1200, true) // MTU probe
+	s.sampler.onPacketSent(now, 0, 1, 1200, 1200)
+	s.sampler.onPacketSent(now.Add(time.Millisecond), 1200, 2, 1450, 1200) // MTU probe
 	rs := s.sampler.onCongestionEvent(now.Add(50*time.Millisecond), nil, []congestion.LostPacketInfo{
 		{PacketNumber: 1, BytesLost: 1200},
 		{PacketNumber: 2, BytesLost: 1450},
@@ -136,7 +136,7 @@ func TestSampleLossWindow(t *testing.T) {
 	r.lost = u32Max
 	now := monotime.Now()
 	for pn := congestion.PacketNumber(1); pn <= 3; pn++ {
-		r.onPacketSent(now, 1200, pn, 1200, 1200, true)
+		r.onPacketSent(now, 1200, pn, 1200, 1200)
 	}
 	r.onCongestionEvent(now.Add(time.Millisecond), nil, []congestion.LostPacketInfo{{PacketNumber: 1}})
 	rs := r.onCongestionEvent(now.Add(2*time.Millisecond), []congestion.AckedPacketInfo{{PacketNumber: 3}}, []congestion.LostPacketInfo{{PacketNumber: 2}})

@@ -408,3 +408,37 @@ func TestRouterRecoveryAllowsSmallSampleHandshakeLoss(t *testing.T) {
 		t.Fatalf("握手期小样本偶发丢包不应拒收恢复，当前状态 %v", r.State())
 	}
 }
+
+func TestRouterIgnoresStaleQuality(t *testing.T) {
+	q := &qualityPath{}
+	r := &Router{
+		cfg: RouterConfig{
+			Transport: "auto", MinQualitySamples: 20, DegradeWindows: 2,
+			DegradeLoss: .2, DegradeRTTMult: 3, Now: time.Now,
+		},
+		state: StateQUICActive, quic: q,
+	}
+	prev := LinkStats{Acked: 10, MinRTT: 50 * time.Millisecond}
+	r.sampleLink(q, prev, LinkStats{}, true)
+	r.sampleLink(&qualityPath{}, LinkStats{MinRTT: time.Millisecond}, prev, true)
+	if r.baselineRTT != prev.MinRTT {
+		t.Fatal("旧会话污染了当前基线")
+	}
+	st := prev
+	st.Acked++
+	st.SRTT = 200 * time.Millisecond
+	r.sampleLink(q, st, prev, false)
+	r.sampleLink(q, st, st, false)
+	prev = st
+	st.Lost++
+	r.sampleLink(q, st, prev, false)
+	if r.badWindows != 1 || r.State() != StateQUICActive {
+		t.Fatal("同一次延迟尖峰被重复计算")
+	}
+	prev = st
+	st.Acked++
+	r.sampleLink(q, st, prev, false)
+	if r.State() != StateQUICBroken {
+		t.Fatal("新确认携带的持续高延迟未触发降级")
+	}
+}

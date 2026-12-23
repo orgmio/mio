@@ -232,8 +232,8 @@ func TestProbeBackoff(t *testing.T) {
 	}
 }
 
-// 模拟复用 QUIC 长连接：网页/ping 加载已退出 FAST_START 且处于低速巡航（5 Mbps），随后突发起跑 380 Mbps 测速。
-func TestMultiplexedSpeedtestRamp(t *testing.T) {
+// 仅回放核心状态机从低速巡航开始的逐轮反馈，逐包起速由 TestMultiplexedSpeedtestRamp 检查。
+func TestCoreSpeedtestRamp(t *testing.T) {
 	c := coreState{step: 1, rtt: 160000, bw: 9765, phase: phaseCruise, backoff: 3}
 	a := ackIn{rtt: 160000, srtt: 160000, interval: 160000, mss: 1250, cwnd: 200}
 	a.pace = uint64(c.bw) * 64

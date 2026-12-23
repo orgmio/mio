@@ -15,7 +15,9 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
+	"github.com/apernet/quic-go/qlogwriter"
 
+	"github.com/orgmio/mio/v2/internal/quictrace"
 	"github.com/orgmio/mio/v2/protocol/cubo"
 )
 
@@ -43,7 +45,11 @@ func DialQUIC(ctx context.Context, addr, dest, publicKey string, rxBps uint64) (
 	if err != nil {
 		return nil, err
 	}
-	conn, err := quic.DialAddr(ctx, addr, tlsConf, DefaultQUICConfig())
+	cfg := DefaultQUICConfig()
+	if trace := quictrace.From(ctx); trace != nil {
+		cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return trace }
+	}
+	conn, err := quic.DialAddr(ctx, addr, tlsConf, cfg)
 	if err != nil {
 		return nil, err
 	}
