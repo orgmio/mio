@@ -123,7 +123,8 @@ func (c *coreState) measure(a *ackIn) bool {
 }
 
 func (c *coreState) lowLoss() bool {
-	return !c.prev.shallow && c.lost > 0 && c.delivered > 0 && c.measured == c.delivered && !c.aboveLow
+	return !c.prev.shallow && c.lost > 0 && c.delivered > 0 && c.measured > 0 &&
+		(c.delivered < 8 || 4*c.measured >= c.delivered) && !c.aboveLow
 }
 
 // 随机丢包时只凭未补偿的交付率判断增长，避免探测溢出反复抬高峰值。
@@ -149,7 +150,10 @@ func (c *coreState) finish(a *ackIn) {
 	switch {
 	case f.shallow:
 		p, f.moderate = raw, true
-	case l > 0 && d > 0 && c.measured == d && !c.aboveLow:
+	case c.lowLoss() ||
+		c.prev.random && !f.high && l > 0 && d > 0 && c.measured > 0 &&
+			(d < 8 || 4*c.measured >= d) &&
+			(a.srtt == 0 || c.rtt == 0 || 100*uint64(a.srtt) <= 125*uint64(c.rtt)):
 		f.random = true
 		// 区间缺少丢包数且峰值尚未补偿时，按完整交付轮补偿。
 		burst := c.phase == phaseFastStart && b > 0 && raw > b &&
@@ -164,7 +168,7 @@ func (c *coreState) finish(a *ackIn) {
 	case d >= 32 && (17*l >= 3*d || f.high && 24*l >= d):
 		f.severe = true
 	default:
-		f.moderate = f.high || n > 0 && 100*l >= 8*n
+		f.moderate = f.high
 	}
 	if !f.high && 5*l > n && p > 0 && d > 0 && !c.limited {
 		c.streak = min(c.streak+1, 3)
@@ -237,7 +241,10 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 	if r > 0 && d > 0 {
 		c.measured += d
 		c.noLift = c.noLift || !lifted
-		c.aboveLow = c.aboveLow || 10*r > 11*base
+		if 10*r > 11*base && (d >= 16 && 8*d >= c.delivered ||
+			a.srtt > 0 && 10*uint64(a.srtt) > 11*base || r > base+max(8000, base/4)) {
+			c.aboveLow = true
+		}
 		if r > base+max(8000, base/4) {
 			c.high += d
 		}
@@ -250,19 +257,24 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 	if v > c.raw {
 		c.raw = quantize(v)
 	}
+	slost := uint64(a.sampleLost)
+	if slost == 0 && c.lost > 0 && c.delivered > 0 &&
+		(c.lowLoss() || c.prev.random && !c.prev.shallow) {
+		slost = uint64(a.sample) * uint64(c.lost) / uint64(c.delivered)
+	}
 	lowRTT := 10*r <= 11*base
 	if c.prev.random {
 		lowRTT = r <= base+max(8000, base/4)
 	}
-	if a.sampleLost > 0 && r > 0 && lowRTT && a.pace > 0 && a.state < caCWR && !c.limited && !c.prev.shallow {
-		burst := c.phase == phaseFastStart && c.bw > 0 && v > c.bw && r > base && !c.prev.random && !c.prev.moderate && !c.prev.severe && a.sample >= 32 && uint64(a.sampleLost)*4 >= uint64(a.sample)
-		overflow := lifted && a.sampleLost >= a.sample && uint64(v)*100 < uint64(c.bw)*74
+	if slost > 0 && r > 0 && lowRTT && a.pace > 0 && a.state < caCWR && !c.limited && !c.prev.shallow {
+		burst := c.phase == phaseFastStart && c.bw > 0 && v > c.bw && r > base && !c.prev.random && !c.prev.moderate && !c.prev.severe && a.sample >= 32 && slost*4 >= uint64(a.sample)
+		overflow := lifted && slost >= uint64(a.sample) && uint64(v)*100 < uint64(c.bw)*74
 		if !burst && !overflow {
 			capRate := sat(a.pace / 64)
 			if (a.state == caOpen || c.prev.random) && c.capCompensation(v) {
 				capRate = min(capRate, c.bw)
 			}
-			extra := uint64(a.sampleLost) * uint64(a.mss)
+			extra := slost * uint64(a.mss)
 			v = min(capRate, deliveryRate(a.bytes+min(extra, u64Max-a.bytes), span))
 		}
 	}
@@ -295,11 +307,10 @@ func (c *coreState) enter(now uint32, p phase, slow bool) {
 	}
 }
 
-func (c *coreState) recoveryProbe(a *ackIn) bool {
-	return a.state == caRecovery && c.prev.random && !c.aboveLow && !c.limited &&
-		!c.soft && !c.refresh && c.streak == 0 && a.acked > 0 && a.rtt > 0 && a.srtt > 0 &&
-		!liftedRTT(uint64(a.rtt), uint64(c.rtt)) && 10*uint64(a.srtt) <= 11*uint64(c.rtt) &&
-		c.measured == c.delivered && (c.delivered < 32 || 17*c.lost < 3*c.delivered)
+// 恢复期仅在存在真实排队拥塞时限制加速，避免随机丢包锁死起步与探测。
+func (c *coreState) recoveryCongested(a *ackIn) bool {
+	return c.prev.high || c.prev.severe || c.prev.shallow ||
+		c.rtt > 0 && a.srtt > 0 && 100*uint64(a.srtt) > 125*uint64(c.rtt)
 }
 
 func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint32, probe bool) {
@@ -357,13 +368,14 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.enter(now, phaseActiveProbe, false)
 		}
 	case phaseActiveProbe:
-		if boundary && f.high {
+		curHigh := c.measured > 0 && 2*c.high > c.measured
+		if boundary && f.high || curHigh {
 			c.backoff = min(3, c.backoff+1)
 			c.step = 1
 			c.enter(now, phaseDrain, true)
 			return
 		}
-		if a.state == caRecovery {
+		if a.state == caRecovery && !probe {
 			if t >= 2*r {
 				c.enter(now, phaseCruise, false)
 			}
@@ -384,7 +396,13 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			} else if 2*t >= 3*r {
 				c.backoff = min(3, c.backoff+1)
 				c.step = max(1, c.step-1)
-				c.enter(now, phaseDrain, false)
+				queued := uint64(a.flight)*20 > uint64(bdp)*21 || c.lost > 0 ||
+					a.rtt > 0 && liftedRTT(uint64(a.rtt), r)
+				if queued {
+					c.enter(now, phaseDrain, false)
+				} else {
+					c.enter(now, phaseCruise, false)
+				}
 			}
 		}
 	case phaseRefRTT:
@@ -416,7 +434,7 @@ func (c *coreState) onAck(a *ackIn) ackOut {
 	v := c.sampleRate(a)
 	b := max(c.bw, c.peak, v)
 	bdp := packets(b, c.rtt, a.mss)
-	probe := v > 0 && c.recoveryProbe(a)
+	probe := a.state == caRecovery && !c.recoveryCongested(a) && !c.limited && !c.refresh
 	c.decide(a, bdp, boundary, fresh, v, b, probe)
 	return c.output(a, bdp, b, probe)
 }
@@ -430,7 +448,7 @@ func (c *coreState) output(a *ackIn, bdp, b uint32, probe bool) ackOut {
 	case phaseFastStart:
 		g, w = startupGain, sat(uint64(bdp)*9/2)
 	case phaseDrain:
-		g, w = 192, sat(uint64(bdp)*3/2)
+		g, w = 210, sat(uint64(bdp)*3/2)
 		if c.slow {
 			g = 166
 		}
@@ -439,18 +457,18 @@ func (c *coreState) output(a *ackIn, bdp, b uint32, probe bool) ackOut {
 			g = 218
 		}
 	case phaseActiveProbe:
-		g, w = c.probeGain(), sat(uint64(bdp)+uint64(max(128, packets(b, 32000, a.mss))))
+		g = c.probeGain()
+		w = max(sat(uint64(bdp)*uint64(max(1024, g*2))>>8),
+			sat(uint64(bdp)+uint64(max(128, packets(b, 32000, a.mss)))))
 	case phaseRefRTT:
 		g, w = 218, max(16, bdp/4)
 	}
-	if a.state == caRecovery {
-		// 恢复期只用首档探测，保留排空和 RTT 校准的减速。
-		if probe && (c.phase == phaseActiveProbe || c.phase == phaseFastStart && c.stall >= 2) {
-			g = 320
-		} else {
-			g = min(g, 256)
-		}
-	} else if (a.idle || c.prev.moderate) && g > 256 {
+	if a.idle && g > 256 {
+		g = 256
+	}
+	if a.state == caRecovery && !probe {
+		g = min(g, 256)
+	} else if c.prev.moderate && g > 256 {
 		g = 256
 	}
 	if b == 0 && r > 0 {
