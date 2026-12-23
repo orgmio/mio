@@ -211,7 +211,13 @@ func (s *Sender) OnPacketSent(
 		}
 	}
 	if isRetransmittable && priorInFlight == 0 && s.core.bw > 0 {
-		s.pacingRate = uint64(s.core.bw) * 64
+		// 避免 /auth 或网页小包把空闲重启速率拉低到极小值，保留 cwnd/rtt 保底节奏。
+		refRTT := s.core.rtt
+		if refRTT == 0 {
+			refRTT = defaultInitRTTUs
+		}
+		floorRate := uint64(max(s.cwnd, initialCwndPackets)) * uint64(s.maxDatagramSize) * usecPerSec / uint64(refRTT)
+		s.pacingRate = max(uint64(s.core.bw)*64, floorRate)
 	}
 	s.pacer.onPacketSent(sentTime, bytes, s.pacerRateBps())
 	s.sampler.onPacketSent(sentTime, priorInFlight, packetNumber, bytes, s.maxDatagramSize, isRetransmittable)

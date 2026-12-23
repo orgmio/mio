@@ -45,7 +45,7 @@ func TestRecoveryProbeLimits(t *testing.T) {
 			t.Fatalf("发送速率 %d，期望 %d", got, want)
 		}
 	}
-	check(200000 * 64)
+	check(100000 * 614 / 4)
 	a.limit = 110000 * 64
 	check(110000 * 64)
 	a.limit = 0
@@ -226,9 +226,48 @@ func TestProbeBackoff(t *testing.T) {
 		advance(c.rtt, c.bw, phaseCruise)
 	}
 	advance(4*c.rtt, c.bw, phaseActiveProbe)
-	advance(125000, 116250, phaseActiveProbe)
+	advance(100000, 116250, phaseActiveProbe)
 	if c.step != 2 || c.backoff != 0 {
 		t.Fatalf("成功探测后档位 %d，退避 %d", c.step, c.backoff)
+	}
+}
+
+// 模拟复用 QUIC 长连接：网页/ping 加载已退出 FAST_START 且处于低速巡航（5 Mbps），随后突发起跑 380 Mbps 测速。
+func TestMultiplexedSpeedtestRamp(t *testing.T) {
+	c := coreState{step: 1, rtt: 160000, bw: 9765, phase: phaseCruise, backoff: 3}
+	a := ackIn{rtt: 160000, srtt: 160000, interval: 160000, mss: 1250, cwnd: 200}
+	a.pace = uint64(c.bw) * 64
+	// 先模拟一次应用受限，确认清零 backoff 后从 5 Mbps 快速爬到 380 Mbps（380M@160ms = 6080 pkts/RTT）。
+	a.limited = true
+	a.now += 160000
+	c.onAck(&a)
+	a.limited = false
+	var queue uint32
+	first90 := 0
+	for r := 1; r <= 12; r++ {
+		sent := max(uint32(a.pace*160/1250000), 10)
+		served := min(queue+sent, 6080)
+		queue = queue + sent - served
+		lost := served / 50 // 2% 随机丢包
+		acked := served - lost
+		a.now += 160000
+		a.rtt = 160000 + queue*26
+		a.srtt = (7*a.srtt + a.rtt) / 8
+		a.prior = a.delivered
+		a.delivered += acked
+		a.acked, a.sample, a.lost, a.sampleLost = acked, acked, lost, lost
+		a.bytes = uint64(acked) * uint64(a.mss)
+		a.flight = queue + served
+		out := c.onAck(&a)
+		a.pace = out.pace
+		a.cwnd = out.cwnd
+		if first90 == 0 && acked >= 5360 { // >= 90% of 380*0.98
+			first90 = r
+		}
+	}
+	t.Logf("复用长连接 5->380 Mbps (160ms, 2%%丢包): first90=%d RTT (%.2fs)", first90, float64(first90)*0.16)
+	if first90 == 0 || first90 > 9 {
+		t.Fatalf("复用长连接起速过慢 first90=%d RTT", first90)
 	}
 }
 

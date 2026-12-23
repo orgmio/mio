@@ -289,7 +289,7 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 }
 
 func (c *coreState) probeGain() uint32 {
-	g := [4]uint32{320, 371, 435, 512}[c.step-1]
+	g := [4]uint32{320, 410, 512, 614}[c.step-1]
 	if c.soft {
 		g = 307
 	}
@@ -353,6 +353,9 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 		if fresh {
 			c.refresh = false
 		}
+		if a.limited || a.idle {
+			c.backoff = 0
+		}
 		if (a.state != caOpen && !probe) || a.limited {
 			return
 		}
@@ -393,7 +396,7 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.soft = false
 			c.backoff = 0
 			c.enter(now, phaseActiveProbe, false)
-		} else if 4*t >= 5*r {
+		} else if t >= r {
 			if 5120*uint64(b) >= uint64(c.baseline)*(5120+13*uint64(c.probeGain()-256)) {
 				c.backoff = 0
 				c.step = min(4, c.step+1)
