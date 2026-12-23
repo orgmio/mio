@@ -120,8 +120,6 @@ func newFallbackProxy(dest, destAddr string) http.Handler {
 }
 
 func serveQUICConn(ctx context.Context, conn *quic.Conn, dest string, fallback http.Handler, dialer protocol.ProxyDialer) {
-	defer conn.CloseWithError(0, "")
-
 	sender := cubo.NewSender(conn.InitialPacketSize())
 	conn.SetCongestionControl(sender)
 
@@ -163,7 +161,7 @@ func serveQUICConn(ctx context.Context, conn *quic.Conn, dest string, fallback h
 			if !authed.Load() {
 				return false, protocol.ErrInvalidRequest
 			}
-			handleQUICTCPStream(ctx, str, dialer)
+			handleQUICTCPStream(conn.Context(), str, dialer)
 			return true, nil
 		},
 	}
@@ -175,6 +173,10 @@ func serveQUICConn(ctx context.Context, conn *quic.Conn, dest string, fallback h
 
 	if err := h3.ServeQUICConn(conn); err != nil && ctx.Err() == nil && conn.Context().Err() == nil {
 		log.Printf("QUIC %s: %s", conn.RemoteAddr(), failure(err))
+	}
+	// 数据报接收阻塞在连接上下文上，先关闭连接再等待读取协程退出。
+	if err := conn.CloseWithError(0, ""); err != nil {
+		log.Printf("QUIC close: %s", failure(err))
 	}
 	udpWG.Wait()
 }
@@ -204,32 +206,57 @@ func handleQUICTCPStream(ctx context.Context, str *quic.Stream, dialer protocol.
 	if err != nil {
 		return
 	}
-	target, err := dialer.DialTCP(ctx, addr)
+	target, err := dialer.DialTCP(str.Context(), addr)
 	if err != nil {
 		_ = protocol.WriteTCPResponse(str, false, "dial failed")
 		return
 	}
-	defer target.Close()
+	closeTarget := sync.OnceFunc(func() {
+		if err := target.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Printf("QUIC TCP close: %s", failure(err))
+		}
+	})
+	defer closeTarget()
+	stopConn := context.AfterFunc(ctx, closeTarget)
+	defer stopConn()
 
 	if err := protocol.WriteTCPResponse(str, true, ""); err != nil {
 		return
 	}
 
+	// 本地发送 FIN 也会取消流上下文，正常半关闭前必须撤销此回调。
+	stopStream := context.AfterFunc(str.Context(), closeTarget)
+	defer stopStream()
+	abort := sync.OnceFunc(func() {
+		str.CancelRead(0)
+		str.CancelWrite(0)
+		closeTarget()
+	})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		bufPtr := quicCopyPool.Get().(*[]byte)
 		defer quicCopyPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(target, str, *bufPtr)
+		if _, err := io.CopyBuffer(target, str, *bufPtr); err != nil {
+			abort()
+			return
+		}
 		if cw, ok := target.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+			if err := cw.CloseWrite(); err != nil {
+				abort()
+			}
 		}
 	}()
 
 	bufPtr := quicCopyPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(str, target, *bufPtr)
+	_, err = io.CopyBuffer(str, target, *bufPtr)
 	quicCopyPool.Put(bufPtr)
-	_ = str.Close()
+	stopStream()
+	if err != nil {
+		abort()
+	} else if err := str.Close(); err != nil {
+		abort()
+	}
 	<-done
 }
 

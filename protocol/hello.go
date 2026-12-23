@@ -14,11 +14,16 @@ var retryRandom = [32]byte{
 }
 
 // 只保留握手头、旧版版本号和随机数，允许跨 TCP 分段和 TLS 记录。
+// 服务端校验 dest 时同步解析 ClientHello 的 SNI 扩展。
 type hello struct {
 	header           [headerLen]byte
 	prefix           [38]byte
 	have, used, left int
 	skip             int
+	wantSNI          bool
+	msg              []byte
+	need             int
+	sni              string
 	ready, invalid   bool
 }
 
@@ -57,6 +62,19 @@ func (h *hello) handshake(p []byte, kind byte) {
 			p = p[n:]
 			continue
 		}
+		if h.need > 0 {
+			n := min(len(p), h.need-len(h.msg))
+			h.msg = append(h.msg, p[:n]...)
+			p = p[n:]
+			if len(h.msg) < h.need {
+				return
+			}
+			h.sni = parseClientHelloSNI(h.msg[4:])
+			h.msg = nil
+			h.need = 0
+			h.ready = true
+			return
+		}
 		n := copy(h.prefix[h.used:], p)
 		h.used += n
 		p = p[n:]
@@ -68,6 +86,21 @@ func (h *hello) handshake(p []byte, kind byte) {
 			h.invalid = true
 			return
 		}
+		if kind == 1 && h.wantSNI {
+			total := 4 + length
+			if total > maxRecord {
+				h.invalid = true
+				return
+			}
+			if total == len(h.prefix) {
+				h.ready = true
+				return
+			}
+			h.msg = make([]byte, len(h.prefix), total)
+			copy(h.msg, h.prefix[:])
+			h.need = total
+			continue
+		}
 		if kind != 2 || h.random() != retryRandom {
 			h.ready = true
 			return
@@ -76,6 +109,62 @@ func (h *hello) handshake(p []byte, kind byte) {
 		h.skip = length - 34
 		h.used = 0
 	}
+}
+
+func parseClientHelloSNI(body []byte) string {
+	// version(2) + random(32)
+	if len(body) < 35 {
+		return ""
+	}
+	i := 34
+	// session_id
+	sidLen := int(body[i])
+	i += 1 + sidLen
+	if i+2 > len(body) {
+		return ""
+	}
+	// cipher_suites
+	csLen := int(binary.BigEndian.Uint16(body[i:]))
+	i += 2 + csLen
+	if i+1 > len(body) {
+		return ""
+	}
+	// compression_methods
+	cmLen := int(body[i])
+	i += 1 + cmLen
+	if i+2 > len(body) {
+		return ""
+	}
+	// extensions
+	extLen := int(binary.BigEndian.Uint16(body[i:]))
+	i += 2
+	end := min(i+extLen, len(body))
+	for i+4 <= end {
+		extType := binary.BigEndian.Uint16(body[i:])
+		eLen := int(binary.BigEndian.Uint16(body[i+2:]))
+		i += 4
+		if i+eLen > end {
+			return ""
+		}
+		if extType == 0 && eLen >= 2 {
+			listEnd := min(i+2+int(binary.BigEndian.Uint16(body[i:])), i+eLen)
+			j := i + 2
+			for j+3 <= listEnd {
+				nameType := body[j]
+				nameLen := int(binary.BigEndian.Uint16(body[j+1:]))
+				j += 3
+				if j+nameLen > listEnd {
+					return ""
+				}
+				if nameType == 0 {
+					return string(body[j : j+nameLen])
+				}
+				j += nameLen
+			}
+		}
+		i += eLen
+	}
+	return ""
 }
 
 func (h *hello) random() [32]byte { return [32]byte(h.prefix[6:]) }

@@ -308,3 +308,137 @@ func TestRouterSlowTargetDialDoesNotDegradeQualityQUIC(t *testing.T) {
 		t.Fatalf("slow remote target dial should not degrade healthy QUIC link, got %v", r.State())
 	}
 }
+
+// 回归测试：热 TCP 赢得单次重连竞速时，不得误判 QUIC_BROKEN，后台握手完成后应正常切回 QUIC。
+func TestRouterWarmTCPWinDoesNotBreakQUIC(t *testing.T) {
+	gate := make(chan struct{})
+	q := &fakePath{name: "new-quic"}
+	tcp := &fakePath{name: "warm-tcp"}
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               tcp,
+		MaxRaceDelay:      5 * time.Millisecond,
+		ProbeTimeout:      2 * time.Second,
+		DisableNetMonitor: true,
+		DialQUIC: func(ctx context.Context) (PathSession, error) {
+			select {
+			case <-gate:
+				return q, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	old := &fakePath{name: "old-quic"}
+	r.promoteQUIC(old, 150*time.Millisecond)
+	_ = old.Close()
+
+	// 热 TCP 立刻赢得竞速返回，但后台 QUIC 握手尚未结束。
+	c, err := r.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	if r.State() == StateQUICBroken {
+		t.Fatal("热 TCP 赢得竞速不应误判 QUIC_BROKEN")
+	}
+
+	// 放行后台 QUIC 握手，应自动升级为 QUIC_ACTIVE。
+	close(gate)
+	deadline := time.Now().Add(time.Second)
+	for r.State() != StateQUICActive && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if r.State() != StateQUICActive || q.Closed() {
+		t.Fatalf("后台 QUIC 握手完成后应恢复 QUIC_ACTIVE，当前状态 %v", r.State())
+	}
+}
+
+// 回归测试：从 QUIC_BROKEN 恢复时，握手期极少量包（不足 MinQualitySamples）丢 1 包不得触发滞回拒收。
+func TestRouterRecoveryAllowsSmallSampleHandshakeLoss(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               &fakePath{name: "tcp"},
+		BaseBackoff:       10 * time.Millisecond,
+		MinQualitySamples: 20,
+		RecoverLoss:       0.02,
+		HealthInterval:    time.Hour,
+		DisableNetMonitor: true,
+		Now:               getNow,
+		DialQUIC: func(context.Context) (PathSession, error) {
+			qp := &qualityPath{fakePath: fakePath{name: "q-recover"}}
+			qp.setStats(LinkStats{Acked: 2, Lost: 1, SRTT: 130 * time.Millisecond, MinRTT: 125 * time.Millisecond})
+			return qp, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	r.markQUICBroken()
+	nowMu.Lock()
+	now = now.Add(20 * time.Millisecond)
+	nowMu.Unlock()
+
+	c, err := r.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for r.State() != StateQUICActive && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if r.State() != StateQUICActive {
+		t.Fatalf("握手期小样本偶发丢包不应拒收恢复，当前状态 %v", r.State())
+	}
+}
+
+func TestRouterIgnoresStaleQuality(t *testing.T) {
+	q := &qualityPath{}
+	r := &Router{
+		cfg: RouterConfig{
+			Transport: "auto", MinQualitySamples: 20, DegradeWindows: 2,
+			DegradeLoss: .2, DegradeRTTMult: 3, Now: time.Now,
+		},
+		state: StateQUICActive, quic: q,
+	}
+	prev := LinkStats{Acked: 10, MinRTT: 50 * time.Millisecond}
+	r.sampleLink(q, prev, LinkStats{}, true)
+	r.sampleLink(&qualityPath{}, LinkStats{MinRTT: time.Millisecond}, prev, true)
+	if r.baselineRTT != prev.MinRTT {
+		t.Fatal("旧会话污染了当前基线")
+	}
+	st := prev
+	st.Acked++
+	st.SRTT = 200 * time.Millisecond
+	r.sampleLink(q, st, prev, false)
+	r.sampleLink(q, st, st, false)
+	prev = st
+	st.Lost++
+	r.sampleLink(q, st, prev, false)
+	if r.badWindows != 1 || r.State() != StateQUICActive {
+		t.Fatal("同一次延迟尖峰被重复计算")
+	}
+	prev = st
+	st.Acked++
+	r.sampleLink(q, st, prev, false)
+	if r.State() != StateQUICBroken {
+		t.Fatal("新确认携带的持续高延迟未触发降级")
+	}
+}

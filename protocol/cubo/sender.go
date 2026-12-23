@@ -22,7 +22,7 @@ const (
 	minPacingBps       uint64 = 65536
 	initialCwndPackets        = 32
 	defaultInitRTTUs          = 60_000
-	Version                   = "v2.0.2-mio"
+	Version                   = "v2.0.6"
 )
 
 // Use 在 QUIC 连接上安装用户态 cubo 拥塞控制器。
@@ -57,6 +57,10 @@ type Sender struct {
 	caState       caState
 	lastSent      congestion.PacketNumber
 	endRecoveryAt congestion.PacketNumber
+	pressure      uint8
+	lastPressure  monotime.Time
+	inFlight      congestion.ByteCount
+	noAckSince    monotime.Time
 }
 
 var _ congestion.CongestionControlEx = (*Sender)(nil)
@@ -77,7 +81,7 @@ func NewSender(initialMaxDatagramSize congestion.ByteCount) *Sender {
 		lastSent:      invalidPacketNumber,
 		endRecoveryAt: invalidPacketNumber,
 	}
-	s.pacingRate = uint64(s.cwnd) * uint64(initialMaxDatagramSize) * usecPerSec * startupGain / (256 * defaultInitRTTUs)
+	s.pacingRate = initialRate(uint32(initialMaxDatagramSize), defaultInitRTTUs)
 	s.pacer = newTokenPacer(initialMaxDatagramSize)
 	return s
 }
@@ -201,26 +205,56 @@ func (s *Sender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
-	// HyNetworks/quic-go 先将本包计入 bytesInFlight 再回调 OnPacketSent，此处还原发包前在途字节数。
-	priorInFlight := bytesInFlight
-	if isRetransmittable {
-		if bytesInFlight >= bytes {
-			priorInFlight = bytesInFlight - bytes
-		} else {
-			priorInFlight = 0
-		}
+	// 纯 ACK 不占用发送预算，也不刷新数据包的空闲计时。
+	if !isRetransmittable {
+		return
 	}
-	if isRetransmittable && priorInFlight == 0 && s.core.bw > 0 {
-		s.pacingRate = uint64(s.core.bw) * 64
+	// HyNetworks/quic-go 回调时已将本包计入在途字节。
+	priorInFlight := max(0, bytesInFlight-bytes)
+	s.trackFlight(sentTime, priorInFlight)
+	s.inFlight = bytesInFlight
+	if priorInFlight == 0 && s.caState == caOpen && s.core.bw > 0 {
+		refRTT := s.core.rtt
+		if refRTT == 0 {
+			refRTT = defaultInitRTTUs
+		}
+		if sentTime.Sub(s.pacer.lastSent) >= time.Duration(refRTT)*time.Microsecond {
+			s.core.restart = s.core.canRestart()
+			s.core.pressure, s.pressure = 0, 0
+			// 巡航窗口可达数倍 BDP，不能直接以整个窗口推算重启速率。
+			floorRate := initialCwndPackets * uint64(s.maxDatagramSize) * usecPerSec / uint64(refRTT)
+			if s.InSlowStart() && s.core.start.limit == 0 {
+				floorRate = initialRate(uint32(s.maxDatagramSize), refRTT)
+			}
+			s.pacingRate = max(uint64(s.core.bw)*64, floorRate)
+		}
 	}
 	s.pacer.onPacketSent(sentTime, bytes, s.pacerRateBps())
-	s.sampler.onPacketSent(sentTime, priorInFlight, packetNumber, bytes, s.maxDatagramSize, isRetransmittable)
+	// 两次发送压力至少相隔一个短窗口，避免同一次突发反复计数。
+	if (bytesInFlight >= s.GetCongestionWindow() || s.pacer.tokens < s.maxDatagramSize) &&
+		(s.lastPressure.IsZero() || sentTime.Sub(s.lastPressure) >= time.Duration(max(1, s.core.rtt/8))*time.Microsecond) {
+		s.lastPressure = sentTime
+		s.pressure = min(2, s.pressure+1)
+	}
+	s.sampler.onPacketSent(sentTime, priorInFlight, packetNumber, bytes, s.maxDatagramSize)
 	s.lastSent = packetNumber
 
-	if isRetransmittable && priorInFlight+bytes < s.GetCongestionWindow() {
-		if priorInFlight == 0 {
-			s.sampler.markAppLimited()
-		}
+	if priorInFlight == 0 && bytes < s.GetCongestionWindow() {
+		s.sampler.markAppLimited()
+	}
+}
+
+func (s *Sender) trackFlight(now monotime.Time, prior congestion.ByteCount) {
+	if s.inFlight == 0 {
+		s.noAckSince = now
+		return
+	}
+	// QueueProbePacket 会先移除旧包，且不回调丢包或超时。仅在持续无确认时收缩窗口。
+	if prior >= s.inFlight || s.caState == caLoss || s.rttStats == nil || s.rttStats.SmoothedRTT() <= 0 {
+		return
+	}
+	if pto := s.rttStats.PTO(true); pto > 0 && now.Sub(s.noAckSince)/3 >= pto {
+		s.OnRetransmissionTimeout(true)
 	}
 }
 
@@ -260,6 +294,10 @@ func (s *Sender) OnCongestionEventEx(
 	if inFlight < 0 {
 		inFlight = 0
 	}
+	s.inFlight = inFlight
+	if len(ackedPackets) > 0 {
+		s.noAckSince = eventTime
+	}
 
 	rs := s.sampler.onCongestionEvent(eventTime, ackedPackets, lostPackets)
 	rttUs := s.sampleRTTUs(rs.rttUs, len(ackedPackets) > 0)
@@ -275,8 +313,11 @@ func (s *Sender) OnCongestionEventEx(
 		s.srttNs.Store(int64(srttUs) * 1000)
 	}
 
+	if s.caState == caLoss {
+		s.core.enter(uint32(nowUs), phaseDrain, true)
+	}
 	s.updateRecovery(ackedPackets, rs.largestLost)
-	if rs.ackedPkts == 0 && rs.losses == 0 {
+	if s.caState == caLoss || rs.ackedPkts == 0 && rs.losses == 0 {
 		return
 	}
 
@@ -287,6 +328,9 @@ func (s *Sender) OnCongestionEventEx(
 		pace: s.pacerRateBps(), limit: s.maxPacingRate.Load(), flight: s.bytesToPacketsCeil(inFlight),
 		cwnd: s.cwnd, clamp: s.cwndClamp, state: s.caState, limited: rs.isAppLimited, idle: rs.idle,
 	}
+	in.pressure = s.pressure
+	in.totalBytes = s.sampler.deliveredBytes
+	s.pressure = 0
 	out := s.core.onAck(&in)
 	s.cwnd = max(out.cwnd, minCwndPkts)
 	if out.pace > 0 {
@@ -324,6 +368,8 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 	srttUs := s.currentSRTTUs(-1)
 	s.core.savedCwnd = s.cwnd
 	s.caState = caLoss
+	s.core.restart, s.pressure = false, 0
+	s.core.pressure = 0
 	s.cwnd = minCwndPkts
 	if s.lastSent != invalidPacketNumber {
 		s.endRecoveryAt = s.lastSent

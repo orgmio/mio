@@ -15,18 +15,13 @@ import (
 	"github.com/apernet/quic-go"
 )
 
-const (
-	quicStreamWindow = 8 << 20  // 8 MiB
-	quicConnWindow   = 20 << 20 // 20 MiB，保持流窗口与连接窗口 2:5 比例
-)
-
-// DefaultQUICConfig 返回对齐 Hysteria 2 实战窗口比例的 Go 原生 QUIC 配置（禁用 0-RTT，开启 Datagram）。
+// DefaultQUICConfig 返回客户端和服务端共用的 QUIC 配置。
 func DefaultQUICConfig() *quic.Config {
 	return &quic.Config{
-		InitialStreamReceiveWindow:     quicStreamWindow,
-		MaxStreamReceiveWindow:         quicStreamWindow,
-		InitialConnectionReceiveWindow: quicConnWindow,
-		MaxConnectionReceiveWindow:     quicConnWindow,
+		InitialStreamReceiveWindow:     8 << 20,
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 24 << 20,
+		MaxConnectionReceiveWindow:     32 << 20,
 		MaxIncomingStreams:             1024,
 		MaxIncomingUniStreams:          128,
 		MaxIdleTimeout:                 30 * time.Second,

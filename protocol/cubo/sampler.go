@@ -205,12 +205,8 @@ func (r *rateSampler) onPacketSent(
 	priorInFlight congestion.ByteCount,
 	pn congestion.PacketNumber,
 	size, maxDatagramSize congestion.ByteCount,
-	isRetransmittable bool,
 ) {
 	r.lastSentPacket = pn
-	if !isRetransmittable {
-		return
-	}
 	if priorInFlight == 0 {
 		r.firstSentTime = sentTime
 		r.deliveredTime = sentTime

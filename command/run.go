@@ -117,6 +117,7 @@ func startInbound(ctx context.Context, in *inbound, wg *sync.WaitGroup, report f
 		if err != nil {
 			return fmt.Errorf("init TCP server: %w", err)
 		}
+		protoSrv.SetDest(in.Dest)
 		slog.Info("TCP inbound listening", "addr", listenAddr, "dest", destAddr)
 		wg.Go(func() {
 			err := mioserver.Listen(ctx, listenAddr, destAddr, func() mioserver.Session {

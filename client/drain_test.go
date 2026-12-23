@@ -54,8 +54,8 @@ func TestSoftDrain(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	for range 2 {
-		r.ReportQUICQuality(.1, time.Millisecond)
+	for range 3 {
+		r.ReportQUICQuality(.25, time.Millisecond)
 	}
 	close(resume)
 	c := <-result
@@ -142,8 +142,8 @@ func TestSoftDrainDownload(t *testing.T) {
 	}
 	for i := range 4 {
 		if i == 2 {
-			for range 2 {
-				r.ReportQUICQuality(.1, time.Millisecond)
+			for range 3 {
+				r.ReportQUICQuality(.25, time.Millisecond)
 			}
 			if r.State() != StateQUICBroken {
 				t.Fatal("未触发软降级")
