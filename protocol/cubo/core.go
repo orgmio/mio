@@ -168,7 +168,7 @@ func (c *coreState) finish(a *ackIn) {
 	case d >= 32 && (17*l >= 3*d || f.high && 24*l >= d):
 		f.severe = true
 	default:
-		f.moderate = f.high
+		f.moderate = f.persist
 	}
 	if !f.high && 5*l > n && p > 0 && d > 0 && !c.limited {
 		c.streak = min(c.streak+1, 3)
@@ -238,14 +238,15 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 	c.lost += min(a.lost, 65535-c.lost)
 	r, base := uint64(a.rtt), uint64(c.rtt)
 	lifted := liftedRTT(r, base)
+	highThresh := base + max(15000, base*7/20)
 	if r > 0 && d > 0 {
 		c.measured += d
 		c.noLift = c.noLift || !lifted
 		if 10*r > 11*base && (d >= 16 && 8*d >= c.delivered ||
-			a.srtt > 0 && 10*uint64(a.srtt) > 11*base || r > base+max(8000, base/4)) {
+			a.srtt > 0 && 10*uint64(a.srtt) > 11*base || r > highThresh) {
 			c.aboveLow = true
 		}
-		if r > base+max(8000, base/4) {
+		if r > highThresh {
 			c.high += d
 		}
 	}
@@ -265,7 +266,7 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 	}
 	lowRTT := 10*r <= 11*base
 	if c.prev.random {
-		lowRTT = r <= base+max(8000, base/4)
+		lowRTT = r <= highThresh
 	}
 	if slost > 0 && r > 0 && lowRTT && a.pace > 0 && a.state < caCWR && !c.limited && !c.prev.shallow {
 		burst := c.phase == phaseFastStart && c.bw > 0 && v > c.bw && r > base && !c.prev.random && !c.prev.moderate && !c.prev.severe && a.sample >= 32 && slost*4 >= uint64(a.sample)
@@ -310,10 +311,10 @@ func (c *coreState) enter(now uint32, p phase, slow bool) {
 	}
 }
 
-// 恢复期仅在存在真实排队拥塞时限制加速，避免随机丢包锁死起步与探测。
+// 恢复期仅在存在真实排队拥塞时限制加速，避免随机丢包或跨境常态抖动锁死起步与探测。
 func (c *coreState) recoveryCongested(a *ackIn) bool {
-	return c.prev.high || c.prev.severe || c.prev.shallow ||
-		c.rtt > 0 && a.srtt > 0 && 100*uint64(a.srtt) > 125*uint64(c.rtt)
+	return c.prev.persist || c.prev.severe || c.prev.shallow ||
+		c.rtt > 0 && a.srtt > 0 && 100*uint64(a.srtt) > 135*uint64(c.rtt)
 }
 
 func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint32, probe bool) {
@@ -371,8 +372,9 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.enter(now, phaseActiveProbe, false)
 		}
 	case phaseActiveProbe:
-		curHigh := c.measured > 0 && 2*c.high > c.measured
-		if boundary && f.high || curHigh {
+		severeQueue := a.rtt > 0 && uint64(a.rtt) > r+max(30000, r/2) &&
+			c.measured > 0 && 2*c.high > c.measured
+		if boundary && f.persist || severeQueue {
 			c.backoff = min(3, c.backoff+1)
 			c.step = 1
 			c.enter(now, phaseDrain, true)

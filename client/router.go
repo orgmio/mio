@@ -70,7 +70,7 @@ type RouterConfig struct {
 	DialQUIC func(ctx context.Context) (PathSession, error)
 
 	// Happy Eyeballs 与退避/滞回调优参数（测试可缩短时长）。
-	BaseBackoff       time.Duration // 默认 60s
+	BaseBackoff       time.Duration // 默认 3s
 	MaxBackoff        time.Duration // 默认 30m
 	MaxRaceDelay      time.Duration // 默认 500ms
 	ProbeTimeout      time.Duration // 默认 5s
@@ -141,7 +141,7 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 		return nil, errors.New("invalid transport mode")
 	}
 	if cfg.BaseBackoff <= 0 {
-		cfg.BaseBackoff = 60 * time.Second
+		cfg.BaseBackoff = 3 * time.Second
 	}
 	if cfg.MaxBackoff <= 0 {
 		cfg.MaxBackoff = 30 * time.Minute

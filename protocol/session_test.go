@@ -113,3 +113,68 @@ func TestSession(t *testing.T) {
 		}
 	}
 }
+
+func clientHelloWithSNI(random [32]byte, sni string) []byte {
+	var ext []byte
+	if sni != "" {
+		nameLen := len(sni)
+		listLen := 3 + nameLen
+		ext = make([]byte, 4+2+listLen)
+		// extension type 0x0000 (server_name)
+		ext[2] = byte((2 + listLen) >> 8)
+		ext[3] = byte(2 + listLen)
+		ext[4] = byte(listLen >> 8)
+		ext[5] = byte(listLen)
+		ext[6] = 0 // host_name
+		ext[7] = byte(nameLen >> 8)
+		ext[8] = byte(nameLen)
+		copy(ext[9:], sni)
+	}
+	var body bytes.Buffer
+	body.Write([]byte{3, 3})           // legacy_version
+	body.Write(random[:])              // random
+	body.WriteByte(0)                  // session_id len
+	body.Write([]byte{0, 2, 0x13, 1})  // cipher_suites (TLS_AES_128_GCM_SHA256)
+	body.Write([]byte{1, 0})           // compression_methods
+	body.Write([]byte{byte(len(ext) >> 8), byte(len(ext))})
+	body.Write(ext)
+	msg := make([]byte, 4+body.Len())
+	msg[0] = 1
+	msg[1] = byte(body.Len() >> 16)
+	msg[2] = byte(body.Len() >> 8)
+	msg[3] = byte(body.Len())
+	copy(msg[4:], body.Bytes())
+	return msg
+}
+
+func TestSessionDestSNI(t *testing.T) {
+	srv := testServer(t, func(context.Context, *Conn) error { return nil })
+	srv.SetDest("developer.nvidia.com")
+
+	check := func(sni string, wantPass bool) {
+		t.Helper()
+		s := srv.Session()
+		rec := tlsRecord(22, clientHelloWithSNI([32]byte{7}, sni))
+		n, take, err := s.Inspect(bufio.NewReader(bytes.NewReader(rec)))
+		requireOK(t, err)
+		if take {
+			t.Fatal("ClientHello 不应直接接管")
+		}
+		if wantPass && n != len(rec) {
+			t.Fatalf("SNI=%q 期望放行继续判定，got n=%d", sni, n)
+		}
+		if !wantPass && n != 0 {
+			t.Fatalf("SNI=%q 期望立即退出判定透传回落，got n=%d", sni, n)
+		}
+	}
+
+	check("developer.nvidia.com", true)
+	check("Developer.NVIDIA.com", true)
+	check("evil.example.com", false)
+	check("", false)
+
+	// IP 目标不携带 SNI 应允许，携带不匹配域名应拒绝。
+	srv.SetDest("127.0.0.1")
+	check("", true)
+	check("evil.example.com", false)
+}

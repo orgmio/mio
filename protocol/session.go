@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -13,6 +14,7 @@ import (
 type Server struct {
 	private ed25519.PrivateKey
 	pub     ed25519.PublicKey
+	dest    string
 	handle  func(context.Context, *Conn) error
 }
 
@@ -30,8 +32,18 @@ func NewServer(privateKey string, handle func(context.Context, *Conn) error) (*S
 	return &Server{private: private, pub: private.Public().(ed25519.PublicKey), handle: handle}, nil
 }
 
+// SetDest 绑定服务端伪装目标域名；设置后 TCP 握手会校验 ClientHello SNI，不匹配则直接透传回落。
+func (s *Server) SetDest(dest string) {
+	if h, _, err := net.SplitHostPort(dest); err == nil {
+		dest = h
+	}
+	s.dest = dest
+}
+
 // 每次接入创建独立的 Session，长期身份由 Server 共享。
-func (s *Server) Session() *Session { return &Session{server: s} }
+func (s *Server) Session() *Session {
+	return &Session{server: s, up: hello{wantSNI: s.dest != ""}}
+}
 
 type Session struct {
 	server   *Server
@@ -74,6 +86,9 @@ func (s *Session) Inspect(r *bufio.Reader) (int, bool, error) {
 		if s.up.invalid {
 			return 0, false, nil
 		}
+		if s.up.ready && !s.matchDest() {
+			return 0, false, nil
+		}
 		return len(rec), false, nil
 	}
 	if rec[0] != 0x17 {
@@ -103,6 +118,17 @@ func (s *Session) Inspect(r *bufio.Reader) (int, bool, error) {
 		return 0, false, err
 	}
 	return len(rec), true, nil
+}
+
+func (s *Session) matchDest() bool {
+	dest := s.server.dest
+	if dest == "" {
+		return true
+	}
+	if net.ParseIP(dest) != nil {
+		return s.up.sni == "" || strings.EqualFold(s.up.sni, dest)
+	}
+	return strings.EqualFold(s.up.sni, dest)
 }
 
 func (s *Session) prepare(salt [64]byte, k trafficKey, req []byte) error {

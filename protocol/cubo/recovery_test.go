@@ -49,12 +49,12 @@ func TestRecoveryProbeLimits(t *testing.T) {
 	a.limit = 110000 * 64
 	check(110000 * 64)
 	a.limit = 0
-	a.srtt = 126000
+	a.srtt = 136000
 	check(100000 * 64)
 	a.srtt = c.rtt
-	c.prev.high = true
+	c.prev.persist = true
 	check(100000 * 64)
-	c.prev.high = false
+	c.prev.persist = false
 	c.prev.severe = true
 	check(100000 * 64)
 	c.prev.severe = false
@@ -84,7 +84,7 @@ func TestRecoveryProbe(t *testing.T) {
 			if c.phase != phaseFastStart || a.pace != 156250*startupGain/4 {
 				t.Fatalf("非拥塞恢复期未维持快启动，速率 %d", a.pace)
 			}
-			a.srtt = 126000
+			a.srtt = 136000
 			tick(760, 40)
 			if c.bw != 156250 || a.pace != 10000000 {
 				t.Fatal("拥塞恢复期未停止加速或重传补偿抬高了峰值")
