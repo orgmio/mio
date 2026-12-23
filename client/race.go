@@ -79,9 +79,7 @@ func racePath[T io.Closer](ctx context.Context, r *Router, open func(context.Con
 			go run(r.tcp, true)
 		case res := <-results:
 			if res.err == nil {
-				if res.tcp {
-					r.loseRace(f)
-				}
+				// 热 TCP 池赢得单次竞速不代表 QUIC 不可用，允许后台 QUIC 握手自然完成并服务后续新流。
 				return res.stream, nil
 			}
 			if ctx.Err() != nil {

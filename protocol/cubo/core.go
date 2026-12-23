@@ -258,7 +258,8 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 		c.raw = quantize(v)
 	}
 	slost := uint64(a.sampleLost)
-	if slost == 0 && c.lost > 0 && c.delivered > 0 &&
+	if slost == 0 && c.lost > 0 && c.delivered > 0 && !c.echo &&
+		!(lifted && 2*c.lost >= c.delivered) &&
 		(c.lowLoss() || c.prev.random && !c.prev.shallow) {
 		slost = uint64(a.sample) * uint64(c.lost) / uint64(c.delivered)
 	}
@@ -271,7 +272,9 @@ func (c *coreState) sampleRate(a *ackIn) uint32 {
 		overflow := lifted && slost >= uint64(a.sample) && uint64(v)*100 < uint64(c.bw)*74
 		if !burst && !overflow {
 			capRate := sat(a.pace / 64)
-			if (a.state == caOpen || c.prev.random) && c.capCompensation(v) {
+			if c.phase == phaseCruise && v <= c.bw {
+				capRate = min(capRate, c.bw)
+			} else if (a.state == caOpen || c.prev.random) && c.capCompensation(v) {
 				capRate = min(capRate, c.bw)
 			}
 			extra := slost * uint64(a.mss)

@@ -301,7 +301,7 @@ func TestRouterDelayedRaceReconnect(t *testing.T) {
 		t.Fatalf("expected QUIC win without TCP dial: tcp=%d quic=%d", tcpPath.dialCount.Load(), q2.dialCount.Load())
 	}
 
-	// 再断开 QUIC 并让 QUIC 变慢，超过延迟窗口后 TCP 应胜出并标 Broken
+	// 再断开 QUIC 并让 QUIC 变慢，超过延迟窗口后 TCP 应胜出本次建流，但不应误判 QUIC_BROKEN
 	_ = q2.Close()
 	slowQUIC.Store(true)
 	c, err = r.DialTCP(context.Background(), "example.com:443")
@@ -309,7 +309,7 @@ func TestRouterDelayedRaceReconnect(t *testing.T) {
 		t.Fatalf("slow QUIC race fallback failed: %v", err)
 	}
 	_ = c.Close()
-	if tcpPath.dialCount.Load() != 1 || r.State() != StateQUICBroken {
-		t.Fatalf("expected TCP win and QUIC_BROKEN: tcp=%d state=%v", tcpPath.dialCount.Load(), r.State())
+	if tcpPath.dialCount.Load() != 1 || r.State() == StateQUICBroken {
+		t.Fatalf("expected TCP win without false QUIC_BROKEN: tcp=%d state=%v", tcpPath.dialCount.Load(), r.State())
 	}
 }

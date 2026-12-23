@@ -22,7 +22,7 @@ const (
 	minPacingBps       uint64 = 65536
 	initialCwndPackets        = 32
 	defaultInitRTTUs          = 60_000
-	Version                   = "v2.0.2-mio"
+	Version                   = "v2.0.4"
 )
 
 // Use 在 QUIC 连接上安装用户态 cubo 拥塞控制器。

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -71,11 +72,11 @@ type RouterConfig struct {
 	// Happy Eyeballs 与退避/滞回调优参数（测试可缩短时长）。
 	BaseBackoff       time.Duration // 默认 60s
 	MaxBackoff        time.Duration // 默认 30m
-	MaxRaceDelay      time.Duration // 默认 300ms
+	MaxRaceDelay      time.Duration // 默认 500ms
 	ProbeTimeout      time.Duration // 默认 5s
 	WindowSize        int           // 流级回退滑动窗口大小，默认 16
-	DegradeWindows    int           // 连续劣化窗口数阈值，默认 2
-	DegradeLoss       float64       // 降级丢包/失败率阈值，默认 0.08
+	DegradeWindows    int           // 连续劣化窗口数阈值，默认 3
+	DegradeLoss       float64       // 降级丢包/失败率阈值，默认 0.20
 	RecoverLoss       float64       // 恢复丢包/失败率阈值，默认 0.02（滞回防抖）
 	DegradeRTTMult    float64       // 降级 RTT 倍数阈值，默认 3.0
 	RecoverRTTMult    float64       // 恢复 RTT 倍数阈值，默认 1.5
@@ -146,7 +147,7 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 		cfg.MaxBackoff = 30 * time.Minute
 	}
 	if cfg.MaxRaceDelay <= 0 {
-		cfg.MaxRaceDelay = 300 * time.Millisecond
+		cfg.MaxRaceDelay = 500 * time.Millisecond
 	}
 	if cfg.ProbeTimeout <= 0 {
 		cfg.ProbeTimeout = 5 * time.Second
@@ -155,10 +156,10 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 		cfg.WindowSize = 16
 	}
 	if cfg.DegradeWindows <= 0 {
-		cfg.DegradeWindows = 2
+		cfg.DegradeWindows = 3
 	}
 	if cfg.DegradeLoss <= 0 {
-		cfg.DegradeLoss = 0.08
+		cfg.DegradeLoss = 0.20
 	}
 	if cfg.RecoverLoss <= 0 {
 		cfg.RecoverLoss = 0.02
@@ -324,7 +325,8 @@ func (r *Router) reportQuality(q PathSession, lossRate float64, rtt time.Duratio
 				r.draining[q] = struct{}{}
 				r.quic = nil
 			}
-			r.markQUICBrokenLocked()
+			cooldown := r.markQUICBrokenLocked()
+			slog.Warn("QUIC soft-downgraded to TCP", "loss", lossRate, "rtt", rtt, "baseline_rtt", r.baselineRTT, "cooldown", cooldown)
 		}
 		return
 	}
@@ -597,6 +599,7 @@ func (r *Router) startDialLocked(autoPromote bool) (*quicFlight, error) {
 					if old != nil && old != q {
 						staleToClose = old
 					}
+					slog.Info("QUIC path active", "rtt", rtt)
 				}
 			}
 		}
@@ -707,20 +710,24 @@ func (r *Router) maybeStartBackgroundProbe() {
 			if f.epoch == r.netEpoch {
 				r.probing = false
 			}
+			var cooldown time.Duration
 			if !r.closed && f.epoch == r.netEpoch {
-				r.markQUICBrokenLocked()
+				cooldown = r.markQUICBrokenLocked()
 			}
 			r.mu.Unlock()
+			if cooldown > 0 {
+				slog.Warn("QUIC background probe failed", "err", f.err, "cooldown", cooldown)
+			}
 			return
 		}
 
-		// 恢复滞回校验：从 Broken 恢复时，同时校验实时链路丢包与同量纲 RTT，避免在临界点来回横跳。
+		// 恢复滞回校验：仅样本量充足时才按丢包率拒收，避免握手期少量包偶发丢包导致反复延长退避。
 		if wasBroken {
 			reject := false
 			hasSRTT := false
 			if qp, ok := f.sess.(QualityProvider); ok {
 				st := qp.LinkStats()
-				if total := st.Acked + st.Lost; total > 0 {
+				if total := st.Acked + st.Lost; total >= r.cfg.MinQualitySamples {
 					if float64(st.Lost)/float64(total) > r.cfg.RecoverLoss {
 						reject = true
 					}
@@ -743,10 +750,14 @@ func (r *Router) maybeStartBackgroundProbe() {
 				if f.epoch == r.netEpoch {
 					r.probing = false
 				}
+				var cooldown time.Duration
 				if !r.closed && f.epoch == r.netEpoch {
-					r.markQUICBrokenLocked()
+					cooldown = r.markQUICBrokenLocked()
 				}
 				r.mu.Unlock()
+				if cooldown > 0 {
+					slog.Warn("QUIC recovery probe rejected by hysteresis", "rtt", f.rtt, "cooldown", cooldown)
+				}
 				return
 			}
 		}
@@ -774,6 +785,7 @@ func (r *Router) maybeStartBackgroundProbe() {
 			r.baselineRTT = f.rtt
 		}
 		r.mu.Unlock()
+		slog.Info("QUIC upgraded from background probe", "rtt", f.rtt)
 
 		if old != nil && old != f.sess {
 			_ = old.Close()
@@ -807,10 +819,14 @@ func (r *Router) promoteQUIC(q PathSession, rtt time.Duration) {
 
 func (r *Router) handleQUICHardFailure(failed PathSession) {
 	r.mu.Lock()
+	var cooldown time.Duration
 	if !r.closed && r.quic == failed {
-		r.markQUICBrokenLocked()
+		cooldown = r.markQUICBrokenLocked()
 	}
 	r.mu.Unlock()
+	if cooldown > 0 {
+		slog.Warn("QUIC hard failure, falling back to TCP", "cooldown", cooldown)
+	}
 }
 
 func (r *Router) markQUICBroken() {
@@ -819,7 +835,7 @@ func (r *Router) markQUICBroken() {
 	r.markQUICBrokenLocked()
 }
 
-func (r *Router) markQUICBrokenLocked() {
+func (r *Router) markQUICBrokenLocked() time.Duration {
 	old := r.quic
 	r.use = nil
 	r.quic = nil
@@ -839,6 +855,7 @@ func (r *Router) markQUICBrokenLocked() {
 	if old != nil {
 		go old.Close()
 	}
+	return cooldown
 }
 
 func (r *Router) recordStreamSample(q PathSession, failed bool, rtt time.Duration) {
