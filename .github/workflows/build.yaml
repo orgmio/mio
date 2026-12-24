@@ -99,7 +99,7 @@ jobs:
           body: |
             # 📝 更新日志
             - 修复和改进
-            - 修复了某些配置文件读取问题
+            - 修复了QUIC路径分片问题
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
