@@ -360,21 +360,40 @@ type defragKey struct {
 }
 
 type defragEntry struct {
-	addr     string
-	frags    [][]byte
-	received int
-	totalLen int
-	created  time.Time
+	key        defragKey
+	prev, next *defragEntry
+	addr       string
+	frags      [][]byte
+	received   int
+	totalLen   int
+	created    time.Time
 }
 
 // Defragger 按 (SessionID, PacketID) 重组超 MTU 分片的 QUIC Datagram，并清理超时未齐分片。
 type Defragger struct {
 	mu      sync.Mutex
 	entries map[defragKey]*defragEntry
+	// 按首片到达时间排序，后续分片不延长有效期。
+	oldest, newest *defragEntry
 }
 
 func NewDefragger() *Defragger {
 	return &Defragger{entries: make(map[defragKey]*defragEntry)}
+}
+
+func (df *Defragger) remove(e *defragEntry) {
+	delete(df.entries, e.key)
+	if e.prev == nil {
+		df.oldest = e.next
+	} else {
+		e.prev.next = e.next
+	}
+	if e.next == nil {
+		df.newest = e.prev
+	} else {
+		e.next.prev = e.prev
+	}
+	e.prev, e.next = nil, nil
 }
 
 // Feed 输入一条解码后的分片；完整重组后返回 (addr, payload, true)，否则返回 false。
@@ -386,57 +405,64 @@ func (df *Defragger) Feed(d QUICDatagram) (string, []byte, bool) {
 		return "", nil, false
 	}
 
-	now := time.Now()
-	key := defragKey{sessionID: d.SessionID, packetID: d.PacketID}
-
-	df.mu.Lock()
-	defer df.mu.Unlock()
-
-	if len(df.entries) >= defragMaxEntries {
-		for k, e := range df.entries {
-			if now.Sub(e.created) > defragTTL {
-				delete(df.entries, k)
-			}
-		}
-		if len(df.entries) >= defragMaxEntries {
-			// 仍超限时丢弃最老条目，防止异常流量撑爆内存。
-			var oldestKey defragKey
-			var oldestTime time.Time
-			first := true
-			for k, e := range df.entries {
-				if first || e.created.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = e.created
-					first = false
-				}
-			}
-			delete(df.entries, oldestKey)
-		}
-	}
-
-	e, ok := df.entries[key]
-	if !ok || len(e.frags) != int(d.FragCount) || now.Sub(e.created) > defragTTL {
-		e = &defragEntry{
-			addr:    d.Addr,
-			frags:   make([][]byte, d.FragCount),
-			created: now,
-		}
-		df.entries[key] = e
-	}
-	if e.frags[d.FragID] == nil {
-		cp := make([]byte, len(d.Payload))
-		copy(cp, d.Payload)
-		e.frags[d.FragID] = cp
-		e.received++
-		e.totalLen += len(cp)
-	}
-	if e.received < len(e.frags) {
+	e := df.addFragment(d)
+	if e == nil {
 		return "", nil, false
 	}
-	delete(df.entries, key)
-	out := make([]byte, 0, e.totalLen)
+	// 条目已移出重组表，最后到达的分片可在锁外直接拼入结果。
+	e.frags[d.FragID] = d.Payload
+	out := make([]byte, 0, e.totalLen+len(d.Payload))
 	for _, f := range e.frags {
 		out = append(out, f...)
 	}
 	return e.addr, out, true
+}
+
+func (df *Defragger) addFragment(d QUICDatagram) *defragEntry {
+	df.mu.Lock()
+	defer df.mu.Unlock()
+
+	now := time.Now()
+	for df.oldest != nil && now.Sub(df.oldest.created) > defragTTL {
+		df.remove(df.oldest)
+	}
+
+	key := defragKey{sessionID: d.SessionID, packetID: d.PacketID}
+	e := df.entries[key]
+	if e != nil && len(e.frags) != int(d.FragCount) {
+		df.remove(e)
+		e = nil
+	}
+	if e == nil {
+		if len(df.entries) >= defragMaxEntries {
+			df.remove(df.oldest)
+		}
+		e = &defragEntry{
+			key:     key,
+			prev:    df.newest,
+			addr:    d.Addr,
+			frags:   make([][]byte, d.FragCount),
+			created: now,
+		}
+		if df.newest == nil {
+			df.oldest = e
+		} else {
+			df.newest.next = e
+		}
+		df.newest = e
+		df.entries[key] = e
+	}
+	if e.frags[d.FragID] != nil {
+		return nil
+	}
+	if e.received+1 == len(e.frags) {
+		df.remove(e)
+		return e
+	}
+	cp := make([]byte, len(d.Payload))
+	copy(cp, d.Payload)
+	e.frags[d.FragID] = cp
+	e.received++
+	e.totalLen += len(cp)
+	return nil
 }
