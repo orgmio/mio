@@ -161,6 +161,7 @@ func startOutbound(ctx context.Context, out *outbound, wg *sync.WaitGroup, repor
 	router, err := mioclient.NewRouter(mioclient.RouterConfig{
 		Transport: out.Transport,
 		Server:    serverAddr,
+		PortJump:  out.jump,
 		Dest:      out.Dest,
 		PublicKey: out.PublicKey,
 	})

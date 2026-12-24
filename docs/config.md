@@ -2,6 +2,8 @@
 
 mio使用 TOML 作为配置文件格式。
 
+如无特殊说明，均为必填。
+
 - 结构
 
 ```toml
@@ -12,11 +14,11 @@ mio使用 TOML 作为配置文件格式。
 [inbounds]
 ```
 
-## 密钥
+## 密钥（必填）
 
-mio 使用一对 ed25519 密钥。
+mio使用一对ed25519密钥派生TLS证书。
 
-在服务端运行：
+需要先在服务端运行：
 
 ```bash
 mio keygen
@@ -61,6 +63,8 @@ socks_listen_port = 10808
 socks5_udp = false
 server = "1.1.1.1"
 server_port = 443
+port_range = "7891-9527"
+jump_time = "30m"
 transport = "auto"
 dest = "one.one.one.one"
 public_key = "mio keygen 输出的 PublicKey"
@@ -82,11 +86,16 @@ public_key = "mio keygen 输出的 PublicKey"
 
 `server_port`：远端服务器端口。
 
-`transport`：选填。控制 mio 客户端到服务端之间的**外层隧道传输协议**（与被代理的应用流量是 TCP 还是 UDP 无关）。
+`port_range`：选填。远程服务器端口范围，用于端口跳跃，只在UDP隧道生效。
 
-默认为 `"auto"`：客户端先通过 TCP 握手承载首包，同时在后台探测并认证 QUIC（UDP）会话；成功后新进来的代理请求（无论内层是 TCP 还是 UDP）自动升级走 QUIC，遇到 UDP 限速或断流时自动回退到 TCP。
+`jump_time`：选填。远程服务器端口跳跃间隔，写法：3s（最小），30s（默认），30s-60s（范围内随机写法），最大1h。
 
-`"tcp"` 强制外层只走 TCP，`"udp"` 强制外层只走 UDP 上的 QUIC。
+`port_range` 包含两端，起始端口须小于结束端口，取值为 1 到 65535。仅在设置了 `port_range` 时填写 `jump_time`。填写时间范围时，客户端每次都在范围内随机选择下一次跳跃的等待时间。
+
+启用后，QUIC 首包随机选择范围内的端口，随后按间隔随机切换到不同端口，保持原有会话。TCP 始终使用 `server_port`。未配置服务端转发时，请省略这两项，QUIC 也会使用 `server_port`。
+
+`transport`：选填。控制 mio 客户端到服务端之间的外层隧道传输协议。默认为`auto`。
+还有两个可选项：`tcp` 强制外层只走 TCP，`udp` 强制外层只走 QUIC。
 
 `dest`：伪装目标地址，可以是域名或IP地址。
 
@@ -114,10 +123,44 @@ private_key = "mio keygen 输出的 PrivateKey"
 
 `listen_port`：服务端监听端口。启用两种传输时，TCP 和 UDP 使用相同的端口号。
 
-`transport`：选填。省略或设为 `"auto"` 时，服务端监听 TCP 和 UDP；UDP 不可用时继续提供 TCP。`"tcp"` 只监听 TCP，`"udp"` 只监听 UDP 并接受 QUIC 连接。
+`transport`：选填。省略或设为 `auto` 时，服务端同时监听所有路径；依旧可选只监听TCP或UDP。
 
 `dest`：伪装目标地址，可以是域名或IP地址。
 
 `dest_port`：选填，伪装目标端口。填写时转发到这个端口；不填时转发到与`listen_port`相同的端口。
 
 `private_key`：服务端私钥种子，运行`mio keygen`生成一对。
+
+## 端口跳跃的服务端配置(可选)
+
+由于本项目issue20中提到要加端口跳跃功能，我自己在测试中也遇到过UDP端口被运营商限速的情况，所以就有了这个选项。
+
+在这个示例中，服务器监听 443 端口，但客户端可以通过 20000-50000 范围内的任何端口连接。
+
+使用下面的规则时，请将客户端示例改为 `port_range = "20000-50000"`，把 `eth0` 替换为实际网卡名，并放行整个 UDP 端口范围。部分端口不可达可能导致跳跃时断流。
+
+## 对于iptables
+
+> IPv4
+`iptables -t nat -A PREROUTING -i eth0 -p udp --dport 20000:50000 -j REDIRECT --to-ports 443`
+> IPv6
+`ip6tables -t nat -A PREROUTING -i eth0 -p udp --dport 20000:50000 -j REDIRECT --to-ports 443`
+
+## 对于nftables
+
+```bash
+define INGRESS_INTERFACE="eth0"
+define PORT_RANGE=20000-50000
+define MIO_SERVER_PORT=443
+
+table inet mio_port_jump {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname $INGRESS_INTERFACE udp dport $PORT_RANGE counter redirect to :$MIO_SERVER_PORT
+  }
+}
+```
+
+mio的二进制文件的服务端不支持监听多个端口。
+
+这是因为，用防火墙规则控制转发的效率比go语言实现高很多，所以直接甩给防火墙好了。

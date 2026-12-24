@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 const client = `[outbounds]
@@ -153,5 +155,35 @@ func BenchmarkLoadConfig(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestPortJumpConfig(t *testing.T) {
+	out, _ := configs()
+	defaultJump, err := protocol.ParsePortJump("1-65535", "30s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range []string{"", "jump_time='30s'", "jump_time='30m'", "jump_time='1h'", "jump_time='3s'", "jump_time='30s-60s'", "jump_time='3s-1h'"} {
+		cfg, err := loadConfig(writeConfig(t, out+"port_range='1-65535'\n"+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Out.PortRange != "1-65535" {
+			t.Fatal("端口范围未加载")
+		}
+		if (cfg.Out.jump == defaultJump) != (extra == "" || extra == "jump_time='30s'") {
+			t.Fatalf("跳跃间隔未生效 %q", extra)
+		}
+	}
+	for _, extra := range []string{"port_range='0-1'", "port_range='2-1'", "port_range='1-1'", "port_range='443'", "port_range='1-65536'", "port_range='1-2-3'", "jump_time='30s'"} {
+		if _, err := loadConfig(writeConfig(t, out+extra)); err == nil {
+			t.Errorf("错误接受 %s", extra)
+		}
+	}
+	for _, d := range []string{"0s", "-1s", "30", "1h1s", "bad", "2999ms", "2s-5s", "60s-30s", "3s-1h1s", "3s-", "3s-5s-7s"} {
+		if _, err := loadConfig(writeConfig(t, out+"port_range='7891-9527'\njump_time='"+d+"'")); err == nil || !strings.Contains(err.Error(), "jump_time") {
+			t.Errorf("jump_time=%s: %v", d, err)
+		}
 	}
 }

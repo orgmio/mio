@@ -61,6 +61,7 @@ type PathSession interface {
 type RouterConfig struct {
 	Transport string // "auto"（默认）、"tcp"、"udp"
 	Server    string // host:port
+	PortJump  protocol.PortJump
 	Dest      string
 	PublicKey string
 	Padding   *protocol.PaddingScheme
@@ -212,9 +213,9 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 	}
 
 	if cfg.Transport != "tcp" && cfg.DialQUIC == nil {
-		server, dest, pub := cfg.Server, cfg.Dest, cfg.PublicKey
+		server, dest, pub, jump := cfg.Server, cfg.Dest, cfg.PublicKey, cfg.PortJump
 		r.cfg.DialQUIC = func(ctx context.Context) (PathSession, error) {
-			s, err := protocol.DialQUIC(ctx, server, dest, pub, 0)
+			s, err := jump.DialQUIC(ctx, server, dest, pub, 0)
 			if err != nil {
 				return nil, err
 			}

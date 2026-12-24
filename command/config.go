@@ -13,6 +13,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/cobra"
+
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 type config struct {
@@ -41,6 +43,9 @@ type outbound struct {
 	Socks5UDP       bool   `toml:"socks5_udp"`
 	Server          string `toml:"server"`
 	ServerPort      uint16 `toml:"server_port"`
+	PortRange       string `toml:"port_range"`
+	JumpTime        string `toml:"jump_time"`
+	jump            protocol.PortJump
 	Transport       string `toml:"transport"`
 	Dest            string `toml:"dest"`
 	PublicKey       string `toml:"public_key"`
@@ -133,6 +138,11 @@ func (cfg *config) validate() error {
 	}
 	if out := cfg.Out; out != nil {
 		out.Transport = cmp.Or(out.Transport, "auto")
+		jump, err := protocol.ParsePortJump(out.PortRange, out.JumpTime)
+		if err != nil {
+			return fmt.Errorf("outbounds.%w", err)
+		}
+		out.jump = jump
 		if _, err := netip.ParseAddr(out.SocksListen); err != nil {
 			return errors.New("outbounds.socks_listen must be an IP address")
 		}
