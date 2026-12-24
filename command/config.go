@@ -76,13 +76,18 @@ func loadConfig(path string) (*config, error) {
 	decoder := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields()
 	if err := decoder.Decode(&cfg); err != nil {
 		// 配置可能含有私钥，报错只显示位置和字段，不回显原文。
+		var unknown *toml.StrictMissingError
+		if errors.As(err, &unknown) && len(unknown.Errors) > 0 {
+			errs := make([]error, len(unknown.Errors))
+			for i, field := range unknown.Errors {
+				line, col := field.Position()
+				errs[i] = fmt.Errorf("%s:%d:%d: unknown field %q", path, line, col, strings.Join(field.Key(), "."))
+			}
+			return nil, errors.Join(errs...)
+		}
 		var field *toml.DecodeError
 		if errors.As(err, &field) {
 			line, col := field.Position()
-			var unknown *toml.StrictMissingError
-			if errors.As(err, &unknown) {
-				return nil, fmt.Errorf("%s:%d:%d: unknown field %q", path, line, col, strings.Join(field.Key(), "."))
-			}
 			if len(field.Key()) > 0 {
 				return nil, fmt.Errorf("%s:%d:%d: invalid value for %q", path, line, col, strings.Join(field.Key(), "."))
 			}

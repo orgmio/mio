@@ -104,6 +104,28 @@ func TestInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestUnknownConfigFields(t *testing.T) {
+	path := writeConfig(t, `[log]
+timestmp = true
+[inbounds]
+private_key = "SECRET"
+  transprot = "tcp"
+dest_prt = 443
+[outbounds]
+sock5_udp = false
+`)
+	_, err := loadConfig(path)
+	want := strings.Join([]string{
+		path + `:2:1: unknown field "log.timestmp"`,
+		path + `:5:3: unknown field "inbounds.transprot"`,
+		path + `:6:1: unknown field "inbounds.dest_prt"`,
+		path + `:8:1: unknown field "outbounds.sock5_udp"`,
+	}, "\n")
+	if err == nil || err.Error() != want {
+		t.Fatalf("配置错误 = %v，期望 %s", err, want)
+	}
+}
+
 func TestCheck(t *testing.T) {
 	out, in := configs()
 	for flag, data := range map[string]string{"-c": out, "--config": in} {
