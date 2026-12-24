@@ -13,6 +13,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/cobra"
+
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 type config struct {
@@ -41,6 +43,9 @@ type outbound struct {
 	Socks5UDP       bool   `toml:"socks5_udp"`
 	Server          string `toml:"server"`
 	ServerPort      uint16 `toml:"server_port"`
+	PortRange       string `toml:"port_range"`
+	JumpTime        string `toml:"jump_time"`
+	jump            protocol.PortJump
 	Transport       string `toml:"transport"`
 	Dest            string `toml:"dest"`
 	PublicKey       string `toml:"public_key"`
@@ -76,13 +81,18 @@ func loadConfig(path string) (*config, error) {
 	decoder := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields()
 	if err := decoder.Decode(&cfg); err != nil {
 		// 配置可能含有私钥，报错只显示位置和字段，不回显原文。
+		var unknown *toml.StrictMissingError
+		if errors.As(err, &unknown) && len(unknown.Errors) > 0 {
+			errs := make([]error, len(unknown.Errors))
+			for i, field := range unknown.Errors {
+				line, col := field.Position()
+				errs[i] = fmt.Errorf("%s:%d:%d: unknown field %q", path, line, col, strings.Join(field.Key(), "."))
+			}
+			return nil, errors.Join(errs...)
+		}
 		var field *toml.DecodeError
 		if errors.As(err, &field) {
 			line, col := field.Position()
-			var unknown *toml.StrictMissingError
-			if errors.As(err, &unknown) {
-				return nil, fmt.Errorf("%s:%d:%d: unknown field %q", path, line, col, strings.Join(field.Key(), "."))
-			}
 			if len(field.Key()) > 0 {
 				return nil, fmt.Errorf("%s:%d:%d: invalid value for %q", path, line, col, strings.Join(field.Key(), "."))
 			}
@@ -128,6 +138,11 @@ func (cfg *config) validate() error {
 	}
 	if out := cfg.Out; out != nil {
 		out.Transport = cmp.Or(out.Transport, "auto")
+		jump, err := protocol.ParsePortJump(out.PortRange, out.JumpTime)
+		if err != nil {
+			return fmt.Errorf("outbounds.%w", err)
+		}
+		out.jump = jump
 		if _, err := netip.ParseAddr(out.SocksListen); err != nil {
 			return errors.New("outbounds.socks_listen must be an IP address")
 		}

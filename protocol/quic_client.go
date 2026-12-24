@@ -41,6 +41,10 @@ type QUICSession struct {
 
 // DialQUIC 建立 QUIC 连接、安装 cubo 拥塞控制并通过 HTTP/3 /auth 完成模式协商。
 func DialQUIC(ctx context.Context, addr, dest, publicKey string, rxBps uint64) (*QUICSession, error) {
+	return PortJump{}.DialQUIC(ctx, addr, dest, publicKey, rxBps)
+}
+
+func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rxBps uint64) (*QUICSession, error) {
 	tlsConf, err := QUICClientTLS(publicKey, dest)
 	if err != nil {
 		return nil, err
@@ -49,7 +53,7 @@ func DialQUIC(ctx context.Context, addr, dest, publicKey string, rxBps uint64) (
 	if trace := quictrace.From(ctx); trace != nil {
 		cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return trace }
 	}
-	conn, err := quic.DialAddr(ctx, addr, tlsConf, cfg)
+	conn, err := j.dial(ctx, addr, tlsConf, cfg)
 	if err != nil {
 		return nil, err
 	}
