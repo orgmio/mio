@@ -1,7 +1,10 @@
 package protocol
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -20,6 +23,7 @@ const (
 	AuthPath   = "/auth"
 	AuthStatus = 233
 
+	HeaderAuth    = "MIO-Auth"
 	HeaderCCRX    = "MIO-CC-RX"
 	HeaderUDP     = "MIO-UDP"
 	HeaderPadding = "MIO-Padding"
@@ -34,6 +38,34 @@ const (
 )
 
 const authPadChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+
+// QUICAuthToken 由服务端 Ed25519 公钥派生 HTTP/3 /auth 请求的 MIO-Auth 令牌。
+func QUICAuthToken(publicKey string) (string, error) {
+	pub, err := decodeKey(publicKey)
+	if err != nil {
+		return "", err
+	}
+	return deriveQUICAuthToken(pub[:]), nil
+}
+
+// QUICAuthTokenFromPrivate 由服务端 Ed25519 私钥种子派生期望的 MIO-Auth 令牌。
+func QUICAuthTokenFromPrivate(privateKey string) (string, error) {
+	seed, err := decodeKey(privateKey)
+	if err != nil {
+		return "", err
+	}
+	defer clear(seed[:])
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	pub := priv.Public().(ed25519.PublicKey)
+	return deriveQUICAuthToken(pub), nil
+}
+
+func deriveQUICAuthToken(pub []byte) string {
+	h := sha256.New()
+	h.Write([]byte("mio-v4-quic-auth"))
+	h.Write(pub)
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
 
 // RandomAuthPadding 生成用于 HTTP/3 协商头的随机 ASCII 填充字符串。
 func RandomAuthPadding() string {

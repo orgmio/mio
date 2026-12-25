@@ -157,7 +157,7 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		_ = server.ServeQUIC(ctx, ln, "127.0.0.1", camo.Listener.Addr().String(), nil)
+		_ = server.ServeQUIC(ctx, ln, "127.0.0.1", camo.Listener.Addr().String(), privStr, nil)
 	}()
 
 	// 1. 错误公钥必须被 TLS 校验拒绝
@@ -242,6 +242,32 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusTeapot || string(body) != "camo-site" {
 		t.Fatalf("回落响应错误 status=%d body=%q err=%v", resp.StatusCode, body, err)
 	}
+
+	// 4. POST /auth 缺少或携带错误 MIO-Auth 时也必须回落至伪装站
+	for _, tc := range []struct {
+		name string
+		auth string
+	}{
+		{name: "missing", auth: ""},
+		{name: "wrong", auth: "invalid-token"},
+	} {
+		authReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://127.0.0.1"+protocol.AuthPath, nil)
+		authReq.Host = "127.0.0.1"
+		authReq.Header.Set(protocol.HeaderCCRX, "0")
+		authReq.Header.Set(protocol.HeaderPadding, protocol.RandomAuthPadding())
+		if tc.auth != "" {
+			authReq.Header.Set(protocol.HeaderAuth, tc.auth)
+		}
+		authResp, err := h3cc.RoundTrip(authReq)
+		if err != nil {
+			t.Fatalf("unauthenticated /auth (%s) failed: %v", tc.name, err)
+		}
+		authBody, err := io.ReadAll(authResp.Body)
+		_ = authResp.Body.Close()
+		if err != nil || authResp.StatusCode != http.StatusTeapot || string(authBody) != "camo-site" {
+			t.Fatalf("unauthenticated /auth (%s) expected fallback, got status=%d body=%q err=%v", tc.name, authResp.StatusCode, authBody, err)
+		}
+	}
 }
 
 func BenchmarkQUICDatagramCodec(b *testing.B) {
@@ -302,7 +328,7 @@ func TestQUICListenerFailure(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err = server.ServeQUIC(t.Context(), ln, "localhost", "localhost:443", nil)
+	err = server.ServeQUIC(t.Context(), ln, "localhost", "localhost:443", base64.RawURLEncoding.EncodeToString(make([]byte, 32)), nil)
 	if err == nil || errors.Is(err, context.Canceled) {
 		t.Fatalf("监听失败被覆盖 %v", err)
 	}

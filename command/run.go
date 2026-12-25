@@ -143,7 +143,7 @@ func startInbound(ctx context.Context, in *inbound, wg *sync.WaitGroup, report f
 		}
 		slog.Info("QUIC inbound listening", "addr", listenAddr, "dest", destAddr)
 		wg.Go(func() {
-			err := mioserver.ServeQUIC(ctx, ln, in.Dest, destAddr, nil)
+			err := mioserver.ServeQUIC(ctx, ln, in.Dest, destAddr, in.PrivateKey, nil)
 			if in.Transport == "auto" && ctx.Err() == nil {
 				slog.Warn("QUIC inbound stopped, continuing with TCP only", "err", err)
 				return

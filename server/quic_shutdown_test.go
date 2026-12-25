@@ -34,7 +34,9 @@ func TestQUICStreamShutdown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- server.ServeQUIC(ctx, ln, "localhost", "localhost:443", nil) }()
+	go func() {
+		done <- server.ServeQUIC(ctx, ln, "localhost", "localhost:443", base64.RawURLEncoding.EncodeToString(priv.Seed()), nil)
+	}()
 	sess, err := protocol.DialQUIC(ctx, ln.Addr().String(), "localhost", base64.RawURLEncoding.EncodeToString(pub), 0)
 	if err != nil {
 		t.Fatal(err)

@@ -34,7 +34,7 @@ var copyPool = sync.Pool{
 
 var udpBufPool = sync.Pool{
 	New: func() any {
-		return new([65536]byte)
+		return new([65765]byte)
 	},
 }
 
@@ -336,7 +336,7 @@ func (p *H2Pool) roundTripWithTimeout(ctx context.Context, reqCancel context.Can
 	var abandoned atomic.Bool
 	go func() {
 		resp, err := slot.cc.RoundTrip(req)
-		if abandoned.Load() {
+		if !abandoned.CompareAndSwap(false, true) {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
@@ -355,7 +355,11 @@ func (p *H2Pool) roundTripWithTimeout(ctx context.Context, reqCancel context.Can
 		}
 		return res.resp, res.err
 	case <-timer.C:
-		abandoned.Store(true)
+		if !abandoned.CompareAndSwap(false, true) {
+			if res := <-ch; res.resp != nil && res.resp.Body != nil {
+				_ = res.resp.Body.Close()
+			}
+		}
 		reqCancel()
 		// 通过 HTTP/2 PING 区分“单个慢目标超时”与“隧道连接假死”，避免误杀同连接上的健康流。
 		pingTimeout := min(time.Second, p.streamTimeout)
@@ -368,7 +372,11 @@ func (p *H2Pool) roundTripWithTimeout(ctx context.Context, reqCancel context.Can
 		}
 		return nil, context.DeadlineExceeded
 	case <-ctx.Done():
-		abandoned.Store(true)
+		if !abandoned.CompareAndSwap(false, true) {
+			if res := <-ch; res.resp != nil && res.resp.Body != nil {
+				_ = res.resp.Body.Close()
+			}
+		}
 		reqCancel()
 		return nil, ctx.Err()
 	}
@@ -436,7 +444,7 @@ type H2UDP struct {
 }
 
 func (u *H2UDP) Send(addr string, payload []byte) error {
-	buf := udpBufPool.Get().(*[65536]byte)
+	buf := udpBufPool.Get().(*[65765]byte)
 	defer udpBufPool.Put(buf)
 	n, err := EncodeUDPFrame(buf[:], addr, payload)
 	if err != nil {
@@ -584,9 +592,9 @@ func serveH2UDP(w http.ResponseWriter, r *http.Request, dialer ProxyDialer) {
 	go func() {
 		defer close(downDone)
 		defer r.Body.Close()
-		rxBuf := udpBufPool.Get().(*[65536]byte)
+		rxBuf := udpBufPool.Get().(*[65765]byte)
 		defer udpBufPool.Put(rxBuf)
-		txBuf := udpBufPool.Get().(*[65536]byte)
+		txBuf := udpBufPool.Get().(*[65765]byte)
 		defer udpBufPool.Put(txBuf)
 		for {
 			_ = udpConn.SetReadDeadline(time.Now().Add(udpTargetIdle))
@@ -617,7 +625,7 @@ func serveH2UDP(w http.ResponseWriter, r *http.Request, dialer ProxyDialer) {
 		}
 	}()
 
-	payloadBuf := udpBufPool.Get().(*[65536]byte)
+	payloadBuf := udpBufPool.Get().(*[65765]byte)
 	defer udpBufPool.Put(payloadBuf)
 	for {
 		addr, ap, n, err := ReadUDPFrame(r.Body, payloadBuf[:maxUDPPayload])

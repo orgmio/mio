@@ -138,6 +138,12 @@ func (c *jumpConn) jump(j PortJump) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	select {
+	case <-c.done:
+		_ = udp.Close()
+		return net.ErrClosed
+	default:
+	}
 	if err := errors.Join(udp.SetReadBuffer(c.readSize), udp.SetWriteBuffer(c.writeSize)); err != nil {
 		slog.Warn("set UDP buffers", "error", err)
 	}

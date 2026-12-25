@@ -49,6 +49,10 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 	if err != nil {
 		return nil, err
 	}
+	authToken, err := QUICAuthToken(publicKey)
+	if err != nil {
+		return nil, err
+	}
 	cfg := DefaultQUICConfig()
 	if trace := quictrace.From(ctx); trace != nil {
 		cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return trace }
@@ -71,6 +75,7 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 		return nil, err
 	}
 	req.Host = dest
+	req.Header.Set(HeaderAuth, authToken)
 	req.Header.Set(HeaderCCRX, strconv.FormatUint(rxBps, 10))
 	req.Header.Set(HeaderPadding, RandomAuthPadding())
 

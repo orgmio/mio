@@ -302,7 +302,7 @@ func TestProxyDownload(t *testing.T) {
 	ln, err := quic.ListenAddr("127.0.0.1:0", tls, cfg)
 	must(t, err)
 	done := make(chan error, 1)
-	go func() { done <- server.ServeQUIC(ctx, ln, "localhost", "127.0.0.1:1", nil) }()
+	go func() { done <- server.ServeQUIC(ctx, ln, "localhost", "127.0.0.1:1", encode(key.Seed()), nil) }()
 	defer func() {
 		cancel()
 		select {

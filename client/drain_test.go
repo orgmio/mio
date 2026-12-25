@@ -104,7 +104,7 @@ func TestSoftDrainDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go server.ServeQUIC(ctx, ln, "127.0.0.1", "127.0.0.1:1", nil)
+	go server.ServeQUIC(ctx, ln, "127.0.0.1", "127.0.0.1:1", encode(key.Seed()), nil)
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
