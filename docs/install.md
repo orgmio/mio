@@ -59,9 +59,9 @@ LibC的话虽然mio不包含任何C语言代码，但是DNS解析部分仍旧需
 创建服务账户，并让它可以读取由 root 管理的配置。
 
 ```bash
-id -u mio >/dev/null 2>&1 || useradd --system --user-group --shell /usr/sbin/nologin mio
-install -d -o root -g mio -m 0750 /etc/mio
-install -o root -g mio -m 0640 ./config.toml /etc/mio/config.toml
+mkdir /etc/mio
+useradd -rs /sbin/nologin mio
+chown -R mio:mio /etc/mio/
 ```
 
 下面的内容应该出现在`/usr/lib/systemd/system/mio.service`文件中。
@@ -100,12 +100,13 @@ WantedBy=multi-user.target
 先将 mio 安装到 `/usr/bin/mio`，然后以 root 身份创建服务账户并安装配置文件。
 
 ```sh
-id -u mio >/dev/null 2>&1 || useradd --system --user-group --shell /usr/sbin/nologin mio
-install -d -o root -g mio -m 0750 /etc/mio
-install -o root -g mio -m 0640 ./config.toml /etc/mio/config.toml
+mkdir /etc/mio
+useradd -rs /sbin/nologin mio
+chown -R mio:mio /etc/mio/
 ```
 
 如果 mio 需要监听 443 等低于 1024 的端口，且系统要求绑定这些端口的进程具有特权，
+
 执行 `setcap cap_net_bind_service=+ep /usr/bin/mio`。替换二进制后需要重新设置。
 
 将以下脚本保存为 `/etc/init.d/mio`。
