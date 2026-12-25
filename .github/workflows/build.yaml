@@ -94,12 +94,12 @@ jobs:
         uses: softprops/action-gh-release@master
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
-          prerelease: true
+          #prerelease: true
           files: mio-${{ matrix.dickname }}
           body: |
             # 📝 更新日志
             - 修复和改进
-            - 修复了QUIC路径分片问题
+            - UDP路径现在支持端口跳跃
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

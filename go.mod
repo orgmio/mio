@@ -3,7 +3,7 @@ module github.com/orgmio/mio/v2
 go 1.27.5
 
 require (
-	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
+	github.com/apernet/quic-go v0.67.0
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/spf13/cobra v1.10.2 // direct
 	github.com/things-go/go-socks5 v0.1.4
