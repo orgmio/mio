@@ -94,12 +94,12 @@ jobs:
         uses: softprops/action-gh-release@master
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
-          prerelease: true
+          #prerelease: true
           files: mio-${{ matrix.dickname }}
           body: |
             # 📝 更新日志
             - 修复和改进
-            - UDP路径现在支持端口跳跃
+            - 现在TLS指纹直接双栈走chromium的TLS指纹，十分的雅致
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

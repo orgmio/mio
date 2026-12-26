@@ -71,19 +71,19 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 
 	certHash, err := QUICPeerCertHash(conn.ConnectionState().TLS)
 	if err != nil {
-		_ = conn.CloseWithError(0, "missing server certificate")
+		_ = conn.CloseWithError(QUICCloseErrProtocolError, "")
 		return nil, err
 	}
 	nonce, nonceEncoded, err := GenerateQUICAuthNonce()
 	if err != nil {
-		_ = conn.CloseWithError(0, "auth nonce failed")
+		_ = conn.CloseWithError(QUICCloseErrProtocolError, "")
 		return nil, err
 	}
 
 	authURL := &url.URL{Scheme: "https", Host: dest, Path: AuthPath}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, authURL.String(), nil)
 	if err != nil {
-		_ = conn.CloseWithError(0, "auth request build failed")
+		_ = conn.CloseWithError(QUICCloseErrProtocolError, "")
 		return nil, err
 	}
 	req.Host = dest
@@ -94,16 +94,16 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 
 	resp, err := h3cc.RoundTrip(req)
 	if err != nil {
-		_ = conn.CloseWithError(0, "auth request failed")
+		_ = conn.CloseWithError(QUICCloseErrProtocolError, "")
 		return nil, err
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != AuthStatus {
-		_ = conn.CloseWithError(0, "auth rejected")
+		_ = conn.CloseWithError(QUICCloseErrProtocolError, "")
 		return nil, fmt.Errorf("MIO QUIC auth rejected: status %d", resp.StatusCode)
 	}
 	if err := VerifyQUICAuthBinding(publicKey, certHash, nonce, resp.Header.Get(HeaderAuthSig)); err != nil {
-		_ = conn.CloseWithError(0, "auth signature invalid")
+		_ = conn.CloseWithError(QUICCloseErrProtocolError, "")
 		return nil, err
 	}
 
@@ -154,7 +154,7 @@ func (s *QUICSession) Close() error {
 		u.closeLocal()
 	}
 	s.udpMu.Unlock()
-	return s.conn.CloseWithError(0, "")
+	return s.conn.CloseWithError(QUICCloseErrOK, "")
 }
 
 // DialTCP 打开独立 QUIC 原生双向流并执行 Hysteria 2 TCPRequest/TCPResponse 握手。

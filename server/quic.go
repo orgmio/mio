@@ -192,7 +192,7 @@ func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken, privat
 	}
 
 	stop := context.AfterFunc(ctx, func() {
-		_ = conn.CloseWithError(0, "")
+		_ = conn.CloseWithError(protocol.QUICCloseErrOK, "")
 	})
 	defer stop()
 
@@ -200,7 +200,7 @@ func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken, privat
 		log.Printf("QUIC %s: %s", conn.RemoteAddr(), failure(err))
 	}
 	// 数据报接收阻塞在连接上下文上，先关闭连接再等待读取协程退出。
-	if err := conn.CloseWithError(0, ""); err != nil {
+	if err := conn.CloseWithError(protocol.QUICCloseErrOK, ""); err != nil {
 		log.Printf("QUIC close: %s", failure(err))
 	}
 	udpWG.Wait()

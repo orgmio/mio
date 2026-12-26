@@ -13,10 +13,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/quicvarint"
 )
 
 const (
+	// 标准 HTTP/3 应用层关闭错误码（RFC 9114），关闭连接时统一传空 reason，避免向对端泄露内部信息。
+	QUICCloseErrOK            quic.ApplicationErrorCode = 0x100 // H3_NO_ERROR
+	QUICCloseErrProtocolError quic.ApplicationErrorCode = 0x101 // H3_GENERAL_PROTOCOL_ERROR
+
 	// QUICTCPFrameType 对齐 Hysteria 2 TCP 代理流帧类型。
 	QUICTCPFrameType uint64 = 0x401
 
