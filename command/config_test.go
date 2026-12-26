@@ -187,3 +187,19 @@ func TestPortJumpConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestQUICCertConfig(t *testing.T) {
+	_, in := configs()
+	cfg, err := loadConfig(writeConfig(t, in+"quic_cert='/path/cert.pem'\nquic_key='/path/key.pem'\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.In.QUICCert != "/path/cert.pem" || cfg.In.QUICKey != "/path/key.pem" {
+		t.Fatalf("unexpected cert config: %q %q", cfg.In.QUICCert, cfg.In.QUICKey)
+	}
+	for _, extra := range []string{"quic_cert='/path/cert.pem'\n", "quic_key='/path/key.pem'\n"} {
+		if _, err := loadConfig(writeConfig(t, in+extra)); err == nil || !strings.Contains(err.Error(), "quic_cert") {
+			t.Errorf("expected error for %q, got %v", extra, err)
+		}
+	}
+}

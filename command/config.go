@@ -35,6 +35,8 @@ type inbound struct {
 	Dest       string  `toml:"dest"`
 	DestPort   *uint16 `toml:"dest_port"`
 	PrivateKey string  `toml:"private_key"`
+	QUICCert   string  `toml:"quic_cert"`
+	QUICKey    string  `toml:"quic_key"`
 }
 
 type outbound struct {
@@ -134,6 +136,8 @@ func (cfg *config) validate() error {
 			return errors.New("inbounds.dest must be a hostname or IP address")
 		case !validKey(in.PrivateKey, ed25519.SeedSize):
 			return errors.New("inbounds.private_key must be a 32-byte Ed25519 seed in unpadded base64url")
+		case (in.QUICCert == "") != (in.QUICKey == ""):
+			return errors.New("inbounds.quic_cert and inbounds.quic_key must both be set")
 		}
 	}
 	if out := cfg.Out; out != nil {

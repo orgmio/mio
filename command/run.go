@@ -129,7 +129,7 @@ func startInbound(ctx context.Context, in *inbound, wg *sync.WaitGroup, report f
 
 	if in.Transport == "auto" || in.Transport == "udp" {
 		// 同步预检证书与端口绑定，保证 auto 模式下 UDP 不可用时只告警、继续提供 TCP。
-		tlsConf, err := protocol.QUICServerTLS(in.PrivateKey, in.Dest)
+		tlsConf, err := protocol.QUICServerTLSWithCert(in.PrivateKey, in.Dest, in.QUICCert, in.QUICKey)
 		if err != nil {
 			return fmt.Errorf("init QUIC TLS: %w", err)
 		}
