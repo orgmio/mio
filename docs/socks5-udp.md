@@ -44,6 +44,6 @@ transport = "auto"
 
 mio 的地址头和应用负载合计最多 65504 字节。IPv4 地址头占 7 字节，IPv6 占 19 字节，域名占域名字节数加 4 字节。这个上限不含 SOCKS5 的保留字段和分片字段，也不含隧道的长度前缀或关联编号。
 
-实际可用大小还受 UDP 路径和 QUIC DATAGRAM 上限约束。超过 QUIC 单包上限时，SOCKS5 中继会丢弃该包并继续处理后续数据报。若小包正常而大包频繁丢失，可先减小应用的单包负载。
+实际可用大小还受 UDP 路径 MTU 影响。外层走 QUIC 时，超过单包上限（默认 1200 字节）的数据报会自动分片发送、对端重组（最多 255 片）；不过任一分片丢失都会导致整包超时丢弃。若小包正常而大包频繁丢失，可先减小应用的单包负载。
 
-字段编码与关联编号见[协议规范第 5 节](protocol.md#5-udp-转发扩展)。
+具体帧格式与分片编码见架构规范的 [HTTP/2 UDP 映射](protocol/ARCHITECTURE.md#35-http2-代理流映射) 和 [QUIC Datagram](protocol/ARCHITECTURE.md#44-quic-datagramudp-代理对齐-hysteria-2)。

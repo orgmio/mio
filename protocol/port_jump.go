@@ -68,12 +68,29 @@ func (j PortJump) next(prev int) int {
 }
 
 func (j PortJump) dial(ctx context.Context, addr string, tlsConf *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-	if j.first == 0 {
-		return quic.DialAddr(ctx, addr, tlsConf, cfg)
-	}
 	remote, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
+	}
+	if j.first == 0 {
+		udp, err := net.ListenUDP("udp", nil)
+		if err != nil {
+			return nil, err
+		}
+		tr := &quic.Transport{
+			Conn:                  udp,
+			ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{},
+		}
+		conn, err := tr.Dial(ctx, remote, tlsConf, cfg)
+		if err != nil {
+			return nil, errors.Join(err, tr.Close(), udp.Close())
+		}
+		go func() {
+			<-conn.Context().Done()
+			_ = tr.Close()
+			_ = udp.Close()
+		}()
+		return conn, nil
 	}
 	remote.Port = j.next(0)
 	udp, err := net.DialUDP("udp", nil, remote)
@@ -82,11 +99,18 @@ func (j PortJump) dial(ctx context.Context, addr string, tlsConf *tls.Config, cf
 	}
 	c := &jumpConn{current: udp, packets: make(chan *jumpPacket, 128), done: make(chan struct{})}
 	go c.receive(udp)
-	conn, err := quic.Dial(ctx, c, remote, tlsConf, cfg)
-	if err != nil {
-		return nil, errors.Join(err, c.Close())
+	tr := &quic.Transport{
+		Conn:                  c,
+		ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{},
 	}
-	go c.run(conn.Context(), j)
+	conn, err := tr.Dial(ctx, remote, tlsConf, cfg)
+	if err != nil {
+		return nil, errors.Join(err, tr.Close(), c.Close())
+	}
+	go func() {
+		c.run(conn.Context(), j)
+		_ = tr.Close()
+	}()
 	return conn, nil
 }
 

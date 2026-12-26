@@ -16,7 +16,7 @@ mio使用 TOML 作为配置文件格式。
 
 ## 密钥（必填）
 
-mio使用一对ed25519密钥派生TLS证书。
+mio 使用一对 Ed25519 密钥验证身份（TCP 后握手验签，以及 QUIC `/auth` 令牌与证书指纹绑定验签）。
 
 需要先在服务端运行：
 
@@ -47,7 +47,7 @@ timestamp = true
 - `level`：日志级别，可选值为`"debug"`、`"info"`、`"warn"`、`"error"`。
 - `output`：日志文件的保存路径，留空则输出到控制台。
 - `timestamp`：是否带完整时间戳，默认`false`。
-  
+
   为`true`时每条日志类似`+0800 2026-11-15 19:00:37`这样的时间开头；
 
   为`false`时，输出到终端的日志带启动以来的秒数（如`INFO[0012]`），输出到文件的日志不带时间。
@@ -113,11 +113,14 @@ transport = "auto"
 dest = "one.one.one.one"
 dest_port = 443
 private_key = "mio keygen 输出的 PrivateKey"
+# 以下两项选填，只作用于 QUIC 路径；不填则默认内存自签标准 ECDSA 证书
+# quic_cert = "/path/to/fullchain.pem"
+# quic_key = "/path/to/privkey.pem"
 ```
 
 - inbounds字段
 
-> `dest`需与客户端`[outbounds].dest`一致，否则客户端校验证书会失败。
+> `dest` 需与客户端 `[outbounds].dest` 一致。不一致时，TCP 路径校验证书会失败，QUIC 路径会直接被回落到伪装站。
 
 `listen`：服务端监听的IP地址。
 
@@ -131,6 +134,8 @@ private_key = "mio keygen 输出的 PrivateKey"
 
 `private_key`：服务端私钥种子，运行`mio keygen`生成一对。
 
+`quic_cert`、`quic_key`：选填，成对使用（只填一个校验会报错）。给服务端 QUIC 路径指定现成的 PEM 证书和私钥文件路径（比如你自己申请的真 CA 证书）；两个都不填时，服务端继续在内存里动态自签一张标准的 ECDSA P-256 证书。注意这两项只管 QUIC，TCP 路径始终直接透传 `dest` 伪装站的真实证书。
+
 ## 端口跳跃的服务端配置(可选)
 
 由于本项目issue20中提到要加端口跳跃功能，我自己在测试中也遇到过UDP端口被运营商限速的情况，所以就有了这个选项。
@@ -142,9 +147,9 @@ private_key = "mio keygen 输出的 PrivateKey"
 ## 对于iptables
 
 > IPv4
-`iptables -t nat -A PREROUTING -i eth0 -p udp --dport 20000:50000 -j REDIRECT --to-ports 443`
+> `iptables -t nat -A PREROUTING -i eth0 -p udp --dport 20000:50000 -j REDIRECT --to-ports 443`
 > IPv6
-`ip6tables -t nat -A PREROUTING -i eth0 -p udp --dport 20000:50000 -j REDIRECT --to-ports 443`
+> `ip6tables -t nat -A PREROUTING -i eth0 -p udp --dport 20000:50000 -j REDIRECT --to-ports 443`
 
 ## 对于nftables
 

@@ -1,9 +1,9 @@
 package protocol
 
 import (
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -37,7 +37,7 @@ func QUICServerTLS(privateKey, dest string) (*tls.Config, error) {
 }
 
 // QUICServerTLSWithCert 构造服务端 QUIC TLS 1.3 配置。
-// 当 certFile 与 keyFile 均非空时直接加载指定路径证书；均为空时使用 privateKey 动态自签。
+// 当 certFile 与 keyFile 均非空时直接加载指定路径证书；均为空时动态签发标准 ECDSA P-256 自签证书。
 func QUICServerTLSWithCert(privateKey, dest, certFile, keyFile string) (*tls.Config, error) {
 	if (certFile == "") != (keyFile == "") {
 		return nil, errors.New("quic_cert and quic_key must both be set")
@@ -50,13 +50,13 @@ func QUICServerTLSWithCert(privateKey, dest, certFile, keyFile string) (*tls.Con
 			return nil, err
 		}
 	} else {
-		seed, err := decodeKey(privateKey)
+		if _, err := decodeKey(privateKey); err != nil {
+			return nil, err
+		}
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, err
 		}
-		defer clear(seed[:])
-		priv := ed25519.NewKeyFromSeed(seed[:])
-		pub := priv.Public().(ed25519.PublicKey)
 
 		serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 		serial, err := rand.Int(rand.Reader, serialLimit)
@@ -79,7 +79,7 @@ func QUICServerTLSWithCert(privateKey, dest, certFile, keyFile string) (*tls.Con
 			tmpl.DNSNames = []string{dest}
 		}
 
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 		if err != nil {
 			return nil, err
 		}
@@ -97,16 +97,12 @@ func QUICServerTLSWithCert(privateKey, dest, certFile, keyFile string) (*tls.Con
 	}, nil
 }
 
-// QUICClientTLS 构造客户端 QUIC TLS 1.3 配置：优先比对叶证书的预共享 Ed25519 公钥，
-// 不匹配时回退至系统 CA 与 dest 域名的标准 X.509 校验。
+// QUICClientTLS 构造客户端 QUIC TLS 1.3 配置。
+// 服务端身份在握手后的 HTTP/3 /auth 阶段通过 TLS Exporter 信道绑定 + Ed25519 签名严格验证。
 func QUICClientTLS(publicKey, dest string) (*tls.Config, error) {
-	keyArr, err := decodeKey(publicKey)
-	if err != nil {
+	if _, err := decodeKey(publicKey); err != nil {
 		return nil, err
 	}
-	expected := make(ed25519.PublicKey, ed25519.PublicKeySize)
-	copy(expected, keyArr[:])
-
 	return &tls.Config{
 		ServerName:             dest,
 		NextProtos:             []string{"h3"},
@@ -114,32 +110,5 @@ func QUICClientTLS(publicKey, dest string) (*tls.Config, error) {
 		MaxVersion:             tls.VersionTLS13,
 		InsecureSkipVerify:     true,
 		SessionTicketsDisabled: true,
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
-				return errors.New("missing MIO QUIC server certificate")
-			}
-			cert, err := x509.ParseCertificate(rawCerts[0])
-			if err != nil {
-				return err
-			}
-			if pub, ok := cert.PublicKey.(ed25519.PublicKey); ok && len(pub) == ed25519.PublicKeySize && subtle.ConstantTimeCompare(pub, expected) == 1 {
-				return nil
-			}
-			opts := x509.VerifyOptions{
-				DNSName:       dest,
-				Intermediates: x509.NewCertPool(),
-			}
-			for _, raw := range rawCerts[1:] {
-				inter, err := x509.ParseCertificate(raw)
-				if err != nil {
-					return err
-				}
-				opts.Intermediates.AddCert(inter)
-			}
-			if _, err := cert.Verify(opts); err != nil {
-				return err
-			}
-			return nil
-		},
 	}, nil
 }

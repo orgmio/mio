@@ -133,6 +133,10 @@ func startInbound(ctx context.Context, in *inbound, wg *sync.WaitGroup, report f
 		if err != nil {
 			return fmt.Errorf("init QUIC TLS: %w", err)
 		}
+		certHash, err := protocol.QUICServerCertHash(tlsConf)
+		if err != nil {
+			return fmt.Errorf("hash QUIC cert: %w", err)
+		}
 		ln, err := listenQUICAddr(listenAddr, tlsConf)
 		if err != nil {
 			if in.Transport == "auto" {
@@ -143,7 +147,7 @@ func startInbound(ctx context.Context, in *inbound, wg *sync.WaitGroup, report f
 		}
 		slog.Info("QUIC inbound listening", "addr", listenAddr, "dest", destAddr)
 		wg.Go(func() {
-			err := mioserver.ServeQUIC(ctx, ln, in.Dest, destAddr, in.PrivateKey, nil)
+			err := mioserver.ServeQUIC(ctx, ln, in.Dest, destAddr, in.PrivateKey, certHash, nil)
 			if in.Transport == "auto" && ctx.Err() == nil {
 				slog.Warn("QUIC inbound stopped, continuing with TCP only", "err", err)
 				return

@@ -94,8 +94,14 @@ func TestPortJumpStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	certHash, err := protocol.QUICServerCertHash(tls)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
-	go func() { done <- server.ServeQUIC(ctx, ln, "localhost", "127.0.0.1:1", encode(key.Seed()), nil) }()
+	go func() {
+		done <- server.ServeQUIC(ctx, ln, "localhost", "127.0.0.1:1", encode(key.Seed()), certHash, nil)
+	}()
 	defer func() {
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {

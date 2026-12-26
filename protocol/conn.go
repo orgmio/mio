@@ -4,10 +4,11 @@ import (
 	"bufio"
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"errors"
 	"net"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 // Conn 由记录层使用。服务端连接仅在接管回调内有效。
@@ -64,7 +65,7 @@ func (c *Client) Dial(ctx context.Context, addr, dest string) (*Conn, error) {
 
 func (c *Client) handshake(ctx context.Context, tcp *net.TCPConn, dest string) (*Conn, error) {
 	wire := &handshakeConn{Conn: tcp, r: bufio.NewReaderSize(tcp, 32<<10)}
-	outer := tls.Client(wire, &tls.Config{ServerName: dest, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true})
+	outer := utls.UClient(wire, &utls.Config{ServerName: dest, MinVersion: utls.VersionTLS13, SessionTicketsDisabled: true}, utls.HelloChrome_Auto)
 	if err := outer.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}

@@ -301,8 +301,12 @@ func TestProxyDownload(t *testing.T) {
 	cfg.Tracer = trace.trace
 	ln, err := quic.ListenAddr("127.0.0.1:0", tls, cfg)
 	must(t, err)
+	certHash, err := protocol.QUICServerCertHash(tls)
+	must(t, err)
 	done := make(chan error, 1)
-	go func() { done <- server.ServeQUIC(ctx, ln, "localhost", "127.0.0.1:1", encode(key.Seed()), nil) }()
+	go func() {
+		done <- server.ServeQUIC(ctx, ln, "localhost", "127.0.0.1:1", encode(key.Seed()), certHash, nil)
+	}()
 	defer func() {
 		cancel()
 		select {

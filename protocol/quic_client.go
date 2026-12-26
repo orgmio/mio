@@ -54,6 +54,7 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 		return nil, err
 	}
 	cfg := DefaultQUICConfig()
+	cfg.ChromeParrot = true
 	if trace := quictrace.From(ctx); trace != nil {
 		cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return trace }
 	}
@@ -68,6 +69,17 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 	tr := &http3.Transport{EnableDatagrams: false}
 	h3cc := tr.NewClientConn(conn)
 
+	certHash, err := QUICPeerCertHash(conn.ConnectionState().TLS)
+	if err != nil {
+		_ = conn.CloseWithError(0, "missing server certificate")
+		return nil, err
+	}
+	nonce, nonceEncoded, err := GenerateQUICAuthNonce()
+	if err != nil {
+		_ = conn.CloseWithError(0, "auth nonce failed")
+		return nil, err
+	}
+
 	authURL := &url.URL{Scheme: "https", Host: dest, Path: AuthPath}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, authURL.String(), nil)
 	if err != nil {
@@ -76,6 +88,7 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 	}
 	req.Host = dest
 	req.Header.Set(HeaderAuth, authToken)
+	req.Header.Set(HeaderAuthNonce, nonceEncoded)
 	req.Header.Set(HeaderCCRX, strconv.FormatUint(rxBps, 10))
 	req.Header.Set(HeaderPadding, RandomAuthPadding())
 
@@ -88,6 +101,10 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 	if resp.StatusCode != AuthStatus {
 		_ = conn.CloseWithError(0, "auth rejected")
 		return nil, fmt.Errorf("MIO QUIC auth rejected: status %d", resp.StatusCode)
+	}
+	if err := VerifyQUICAuthBinding(publicKey, certHash, nonce, resp.Header.Get(HeaderAuthSig)); err != nil {
+		_ = conn.CloseWithError(0, "auth signature invalid")
+		return nil, err
 	}
 
 	if peerRX, err := strconv.ParseUint(resp.Header.Get(HeaderCCRX), 10, 64); err == nil && peerRX > 0 {

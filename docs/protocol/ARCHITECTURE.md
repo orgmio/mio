@@ -12,7 +12,7 @@ flowchart TD
     Router -->|"首连 / 兜底 / 降级"| TCPPool["TCP 通道池 (4 条并发 HTTP/2 长连接)"]
     Router -->|"后台探测就绪 / 升级"| QUICPath["QUIC 通道 (Hysteria 2 风格)"]
 
-    subgraph TCPStack["TCP 通道栈 (Go 原生 TLS 指纹)"]
+    subgraph TCPStack["TCP 通道栈 (Chrome/Brave 指纹，utls)"]
         TCPPool --> Pretend["阶段一：伪装站真 TLS 透传 (默认复用监听端口)"]
         Pretend --> Switch["阶段二：拟真填充切换包试解密 (失败无损透传伪装站)"]
         Switch --> AEAD["阶段三：单层 AEAD 记录层 (0x17 伪装头)"]
@@ -20,11 +20,11 @@ flowchart TD
         PadLayer --> H2["HTTP/2 帧流承载代理子流"]
     end
 
-    subgraph QUICStack["QUIC 通道栈 (Go 原生 QUIC 指纹，无二次加密)"]
-        QUICPath --> QTLS["QUIC TLS 1.3 (服务端 Ed25519 自签证书 + 预共享公钥校验)"]
-        QTLS --> H3Mode{"HTTP/3 模式协商分流"}
+    subgraph QUICStack["QUIC 通道栈 (Chrome/Brave 指纹，ChromeParrot，无二次加密)"]
+        QUICPath --> QTLS["QUIC TLS 1.3 (自定义证书或标准 ECDSA P-256 自签)"]
+        QTLS --> H3Mode{"HTTP/3 /auth 协商 + 证书指纹绑定验签"}
         H3Mode -->|"协商失败 / 普通请求"| Fallback["反向代理转发至伪装站点"]
-        H3Mode -->|"协商成功 (233)"| Native["Hysteria 2 传输层"]
+        H3Mode -->|"协商成功 (233 + 验签通过)"| Native["Hysteria 2 传输层 + Cubo 拥塞控制"]
         Native --> QTCP["TCP 代理：QUIC 原生双向流 (0x401)"]
         Native --> QUDP["UDP 代理：QUIC Datagram + 分片"]
     end
@@ -37,7 +37,7 @@ flowchart TD
 ### 2.1 基础算法
 
 - **服务端身份**：[Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.5)。`private_key` 解码为随机生成的 32 字节种子，按标准生成签名密钥对。`public_key` 解码为客户端预先固定的 32 字节原始公钥 `server_pub`。两项配置均使用无填充 base64url。种子仅由服务端保管，用于恢复签名密钥，禁止用作会话密钥或静态交换密钥。
-- **身份用途**：服务端用 Ed25519 签署 TCP 握手和 QUIC 自签证书，并由同一对密钥派生 QUIC `/auth` 的 `MIO-Auth` 校验令牌。客户端需配置对应的服务端公钥。
+- **身份用途**：服务端用 Ed25519 签署 TCP 后握手响应，以及 QUIC `/auth` 的证书指纹信道绑定消息，并由同一对密钥派生 QUIC `/auth` 的 `MIO-Auth` 校验令牌。客户端只需配置对应的服务端公钥。
 - **TCP 临时交换**：双方为每条连接（包括池内每条连接和每次重试）各自用安全随机源生成独立的 [X25519](https://www.rfc-editor.org/rfc/rfc7748#section-6.1) 密钥对。交换公钥为原始 32 字节编码。计算失败或共享秘密全零时终止握手。
 
 - **TCP 切换与会话记录**：统一使用 AES-256-GCM，`Cid = 0x03`，密钥 32 字节、Nonce 12 字节、标签 16 字节。禁止降级到其他套件。此约束不改变伪装站 TLS 或 QUIC 的原生协商。
@@ -197,30 +197,37 @@ Type = 0x04 (CLOSE，优雅关闭)：
 
 ## 4. QUIC 路径精确帧格式（追随 Hysteria 2 标准）
 
-QUIC 路径直接使用 Go 原生 QUIC（RFC 9000）与内置 TLS 1.3，**严禁在 QUIC 流或 Datagram 内叠加二次加密**。
+QUIC 路径使用 `HyNetworks/quic-go` 开启 `ChromeParrot`（对齐 Chrome / Brave 的 QUIC ClientHello、传输参数及 0 字节 Source CID）与内置 TLS 1.3，**严禁在 QUIC 流或 Datagram 内叠加二次加密**。
 
-### 4.1 TLS 1.3 证书与预共享公钥校验
+### 4.1 TLS 1.3 证书与指纹对齐
 
-- 服务端启动时使用 Ed25519 私钥在内存中签发自签 X.509 证书，ALPN 为 `h3`。
-- 客户端握手时跳过系统 CA 与域名校验，提取服务端叶证书中的 Ed25519 公钥并与本地预配置 `server_pub` 逐字节比对，缺失、类型错误或不相等则立即断开。必须保留 TLS 对服务端握手签名和 Finished 的验证。恢复连接也必须绑定当前固定公钥，无法确认时须重新完整握手。
+- **可选外部证书**：服务端若同时配置 `quic_cert` 与 `quic_key`，直接通过 `tls.LoadX509KeyPair` 加载并返回该证书链（支持 Let's Encrypt 等真实 CA 证书）。只填其一时启动直接报错。
+- **默认标准自签**：两者均留空时，服务端在内存中动态签发**纯标准的 ECDSA P-256 自签 X.509 证书**（ALPN 为 `h3`，不添加任何自定义扩展）。选用 ECDSA P-256 是因为 Chrome / Brave 的 TLS `signature_algorithms` 不包含 Ed25519，只有用 ECDSA/RSA 才能与 `ChromeParrot` 正常握手。
+- 客户端在 TLS 握手阶段跳过 CA 校验（由 §4.2 的证书指纹信道绑定完成最终身份认证），同时保留 TLS 1.3 握手签名、Finished 校验并禁用 0-RTT。
 
-### 4.2 HTTP/3 模式协商与伪装回落
+### 4.2 HTTP/3 模式协商、证书指纹绑定验签与伪装回落
 
-QUIC 建连完成后，客户端通过 HTTP/3 发送模式协商请求（对齐 Hysteria 2 `/auth` 语义）：
+QUIC 建连完成后，客户端通过 HTTP/3 发送模式协商请求（对齐 Hysteria 2 `/auth` 语义，并叠加信道绑定验签防中间人）：
 
 - **请求行与头部**：
   - `:method`: `POST`
   - `:authority`: 伪装站点域名
   - `:path`: `/auth`
   - `MIO-Auth`: 由服务端 Ed25519 公钥派生的认证令牌（`base64url(SHA256("mio-v4-quic-auth" || server_pub))`），服务端常量时间比对通过后才允许进入代理模式。
-  - `MIO-CC-RX`: 客户端期望最大接收速率（十进制字节/秒，`0` 表示由拥塞控制自动探测）。
+  - `MIO-Auth-Nonce`: 客户端为本次连接生成的 16 字节随机数，无填充 base64url 编码。
+  - `MIO-CC-RX`: 客户端期望最大接收速率（十进制字节/秒，`0` 表示由 Cubo 自动探测）。
   - `MIO-Padding`: 随机长度 ASCII 填充字符串，打散协商包特征。
+
+- **证书指纹信道绑定签名公式**：
+  - 服务端取当前提供给客户端的叶证书 DER 字节计算 `cert_hash = SHA256(leaf_cert_der)`；客户端取握手收到的 `PeerCertificates[0].Raw` 计算相同的 `cert_hash`。
+  - 服务端签名：`sig = Ed25519.Sign(server_priv, "mio-v4-quic-cert-bind" || cert_hash || nonce)`，以无填充 base64url 写入响应头 `MIO-Auth-Sig`。
+  - 客户端收到 `233` 后，必须使用本地预共享 `server_pub` 校验 `MIO-Auth-Sig`；校验失败立即关闭 QUIC 连接，严禁打开任何代理流或发送数据报。
 
 - **协商成功响应**：
   - HTTP/3 状态码：`233`
-  - 响应头：`MIO-UDP: true`、`MIO-CC-RX: <服务端接收速率>`、`MIO-Padding: <随机填充>`
+  - 响应头：`MIO-Auth-Sig: <Ed25519 签名>`、`MIO-UDP: true`、`MIO-CC-RX: <服务端接收速率>`、`MIO-Padding: <随机填充>`
 - **协商失败或普通 HTTP/3 请求**：
-  - 服务端不返回 `233`，直接将该 HTTP/3 请求反向代理转发至伪装站点（使用配置的伪装端口，未配置则复用监听端口）。
+  - 服务端不返回 `233`（缺失或非法的 `MIO-Auth-Nonce` 也视为失败），直接将该 HTTP/3 请求反向代理转发至伪装站点（使用配置的伪装端口，未配置则复用监听端口）。
 
 ### 4.3 QUIC 原生双向流（TCP 代理，对齐 Hysteria 2）
 
@@ -260,9 +267,9 @@ QUIC 建连完成后，客户端通过 HTTP/3 发送模式协商请求（对齐 
 - 未超 QUIC Datagram MTU：`FragID = 0`，`FragCount = 1`。
 - 超过 MTU 时按 Hysteria 2 规则切分为多个分片，接收端按 `(SessionID, PacketID)` 重组，超期未齐则丢弃。
 
-### 4.5 QUIC 流控窗口与缓冲区调优边界（对齐 Hysteria 2 实战）
+### 4.5 QUIC 流控窗口与缓冲区调优边界
 
-- **流窗口与连接窗口比例**：保持约 **`2 : 5`**（如默认 `8 MiB : 20 MiB`，高带宽场景可等比调优至 `25.6 MiB : 64 MiB`），防止单条慢速或阻塞流耗尽整条 QUIC 连接的接收窗口而饿死其他并发流。
+- **流窗口与连接窗口默认值**：默认配置单流初始窗口 `8 MiB`（上限 `16 MiB`）、连接初始窗口 `24 MiB`（上限 `32 MiB`），保持单流不饿死整条连接（比例 `1 : 3`）。注意开启 `ChromeParrot` 后，客户端初始流控参数会以 `HyNetworks/quic-go` 的模拟配置为准。
 - **操作系统 UDP Socket 缓冲区**：部署与压测环境应确保内核 UDP 读写缓冲区充足（Linux 推荐 `net.core.rmem_max` / `wmem_max >= 16 MiB`，macOS 推荐 `kern.ipc.maxsockbuf >= 20 MiB`），避免高速转发时因内核收包缓冲区溢出导致假丢包。
 
 ---
@@ -279,10 +286,10 @@ stateDiagram-v2
     QUIC_BROKEN --> QUIC_ACTIVE: 退避冷却到期后后台探针恢复 (或网络切换清零)
 ```
 
-关键行为参数（建议默认值，可在基准测试中微调）：
+关键行为参数（当前代码默认值）：
 
-1. **延迟竞速窗口（已知 QUIC 可用重连时）**：`delay = min(300ms, 1.5 * last_quic_handshake_rtt)`。先发 QUIC，窗口内成功则取消 TCP；超时则并发拉起 TCP，先通者胜出。
-2. **`Broken` 指数退避**：基础冷却 `60s`，连续失败按 `60s → 120s → 240s → ...` 翻倍，上限 `30min`。
+1. **延迟竞速窗口（已知 QUIC 可用重连时）**：`delay = min(500ms, 1.5 * last_quic_handshake_rtt)`。先发 QUIC，窗口内成功则取消 TCP；超时则并发拉起 TCP，先通者胜出。
+2. **`Broken` 指数退避**：基础冷却 `3s`，连续失败按 `3s → 6s → 12s → ...` 翻倍，上限 `30min`。
 3. **软干扰滞回防抖**：
    - 降级条件：连续滑动窗口内 QUIC 丢包率持续超限或建流/RTT 明显恶化于基线。
    - 恢复条件：冷却后后台探针确认丢包率与握手延迟均显著优于降级阈值，才允许重新升级。

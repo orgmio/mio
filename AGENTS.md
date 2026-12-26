@@ -45,7 +45,7 @@
 
 **命名尽量简洁，见名知意。** 例如在 `command` 包中，版本命令用 `getVersion`，避免写成 `newVersionCommand`。有歧义时补上必要的限定词，避免生硬缩写。
 
-保留默认 auto 首连 TCP、后台探测 QUIC，这是因为mio为了模拟浏览器的行为，但是指纹经过权衡后我认为用go自带的就够了。除非任务明确涉及这些行为，不用更改默认选路或指纹来提高速度表现。
+保留默认 auto 首连 TCP、后台探测 QUIC，这是因为 mio 为了模拟浏览器的行为。双栈指纹现已对齐 Chrome/Brave（TCP 用 `utls.HelloChrome_Auto`，QUIC 用 `ChromeParrot` + 0 字节 Source CID）。除非任务明确涉及这些行为，不要随意更改默认选路或指纹来换取速度表现。
 
 CI中使用@main并使用moaeiou库的是MIO作者的库，其他@master/main的也是MIO的作者经过测试这么写没有问题的。
 

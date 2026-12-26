@@ -131,11 +131,11 @@ func clientHelloWithSNI(random [32]byte, sni string) []byte {
 		copy(ext[9:], sni)
 	}
 	var body bytes.Buffer
-	body.Write([]byte{3, 3})           // legacy_version
-	body.Write(random[:])              // random
-	body.WriteByte(0)                  // session_id len
-	body.Write([]byte{0, 2, 0x13, 1})  // cipher_suites (TLS_AES_128_GCM_SHA256)
-	body.Write([]byte{1, 0})           // compression_methods
+	body.Write([]byte{3, 3})          // legacy_version
+	body.Write(random[:])             // random
+	body.WriteByte(0)                 // session_id len
+	body.Write([]byte{0, 2, 0x13, 1}) // cipher_suites (TLS_AES_128_GCM_SHA256)
+	body.Write([]byte{1, 0})          // compression_methods
 	body.Write([]byte{byte(len(ext) >> 8), byte(len(ext))})
 	body.Write(ext)
 	msg := make([]byte, 4+body.Len())

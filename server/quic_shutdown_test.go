@@ -33,9 +33,13 @@ func TestQUICStreamShutdown(t *testing.T) {
 	defer ln.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	certHash, err := protocol.QUICServerCertHash(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- server.ServeQUIC(ctx, ln, "localhost", "localhost:443", base64.RawURLEncoding.EncodeToString(priv.Seed()), nil)
+		done <- server.ServeQUIC(ctx, ln, "localhost", "localhost:443", base64.RawURLEncoding.EncodeToString(priv.Seed()), certHash, nil)
 	}()
 	sess, err := protocol.DialQUIC(ctx, ln.Addr().String(), "localhost", base64.RawURLEncoding.EncodeToString(pub), 0)
 	if err != nil {

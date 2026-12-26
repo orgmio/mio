@@ -4,7 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -47,7 +48,7 @@ func TestDial(t *testing.T) {
 	var logs bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&logs)
-	pub, priv, err := ed25519.GenerateKey(nil)
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	requireOK(t, err)
 	now := time.Now()
 	template := &x509.Certificate{
@@ -56,7 +57,7 @@ func TestDial(t *testing.T) {
 		NotBefore:    now.Add(-time.Minute),
 		NotAfter:     now.Add(time.Hour),
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, priv)
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
 	requireOK(t, err)
 	cert, err := x509.ParseCertificate(der)
 	requireOK(t, err)

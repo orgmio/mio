@@ -53,15 +53,19 @@ func ListenQUIC(ctx context.Context, addr, dest, destAddr, privateKey string, di
 	if err != nil {
 		return err
 	}
+	certHash, err := protocol.QUICServerCertHash(tlsConf)
+	if err != nil {
+		return err
+	}
 	ln, err := quic.ListenAddr(addr, tlsConf, protocol.DefaultQUICConfig())
 	if err != nil {
 		return err
 	}
-	return ServeQUIC(ctx, ln, dest, destAddr, privateKey, dialer)
+	return ServeQUIC(ctx, ln, dest, destAddr, privateKey, certHash, dialer)
 }
 
 // ServeQUIC 在已有 *quic.Listener 上提供 MIO v4 QUIC 服务（便于测试绑定随机端口）。
-func ServeQUIC(ctx context.Context, ln *quic.Listener, dest, destAddr, privateKey string, dialer protocol.ProxyDialer) error {
+func ServeQUIC(ctx context.Context, ln *quic.Listener, dest, destAddr, privateKey string, certHash []byte, dialer protocol.ProxyDialer) error {
 	authToken, err := protocol.QUICAuthTokenFromPrivate(privateKey)
 	if err != nil {
 		return err
@@ -94,7 +98,7 @@ func ServeQUIC(ctx context.Context, ln *quic.Listener, dest, destAddr, privateKe
 			return errors.Join(err, closeErr)
 		}
 		wg.Go(func() {
-			serveQUICConn(ctx, conn, dest, authToken, fallback, dialer)
+			serveQUICConn(ctx, conn, dest, authToken, privateKey, certHash, fallback, dialer)
 		})
 	}
 }
@@ -129,7 +133,7 @@ func newFallbackProxy(dest, destAddr string) http.Handler {
 	return proxy
 }
 
-func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken string, fallback http.Handler, dialer protocol.ProxyDialer) {
+func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken, privateKey string, certHash []byte, fallback http.Handler, dialer protocol.ProxyDialer) {
 	sender := cubo.NewSender(conn.InitialPacketSize())
 	conn.SetCongestionControl(sender)
 
@@ -142,6 +146,16 @@ func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken string,
 		EnableDatagrams: false,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if isQUICAuthRequest(r, dest, authToken) {
+				nonce, err := protocol.DecodeQUICAuthNonce(r.Header.Get(protocol.HeaderAuthNonce))
+				if err != nil {
+					fallback.ServeHTTP(w, r)
+					return
+				}
+				sig, err := protocol.SignQUICAuthBinding(privateKey, certHash, nonce)
+				if err != nil {
+					fallback.ServeHTTP(w, r)
+					return
+				}
 				if rxStr := r.Header.Get(protocol.HeaderCCRX); rxStr != "" {
 					if rx, err := strconv.ParseUint(rxStr, 10, 64); err == nil && rx > 0 {
 						sender.SetMaxPacingRate(rx)
@@ -153,6 +167,7 @@ func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken string,
 						serveQUICDatagrams(ctx, conn, dialer)
 					})
 				})
+				w.Header().Set(protocol.HeaderAuthSig, sig)
 				w.Header().Set(protocol.HeaderUDP, "true")
 				w.Header().Set(protocol.HeaderCCRX, "0")
 				w.Header().Set(protocol.HeaderPadding, protocol.RandomAuthPadding())

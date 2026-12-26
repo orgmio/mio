@@ -156,8 +156,12 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	certHash, err := protocol.QUICServerCertHash(tlsConf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	go func() {
-		_ = server.ServeQUIC(ctx, ln, "127.0.0.1", camo.Listener.Addr().String(), privStr, nil)
+		_ = server.ServeQUIC(ctx, ln, "127.0.0.1", camo.Listener.Addr().String(), privStr, certHash, nil)
 	}()
 
 	// 1. 错误公钥必须被 TLS 校验拒绝
@@ -328,7 +332,11 @@ func TestQUICListenerFailure(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err = server.ServeQUIC(t.Context(), ln, "localhost", "localhost:443", base64.RawURLEncoding.EncodeToString(make([]byte, 32)), nil)
+	certHash, err := protocol.QUICServerCertHash(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = server.ServeQUIC(t.Context(), ln, "localhost", "localhost:443", base64.RawURLEncoding.EncodeToString(make([]byte, 32)), certHash, nil)
 	if err == nil || errors.Is(err, context.Canceled) {
 		t.Fatalf("监听失败被覆盖 %v", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -23,10 +24,15 @@ const (
 	AuthPath   = "/auth"
 	AuthStatus = 233
 
-	HeaderAuth    = "MIO-Auth"
-	HeaderCCRX    = "MIO-CC-RX"
-	HeaderUDP     = "MIO-UDP"
-	HeaderPadding = "MIO-Padding"
+	HeaderAuth      = "MIO-Auth"
+	HeaderAuthNonce = "MIO-Auth-Nonce"
+	HeaderAuthSig   = "MIO-Auth-Sig"
+	HeaderCCRX      = "MIO-CC-RX"
+	HeaderUDP       = "MIO-UDP"
+	HeaderPadding   = "MIO-Padding"
+
+	quicAuthNonceLen = 16
+	quicBindingLabel = "mio-v4-quic-cert-bind"
 
 	maxQUICAddrLen    = 2048
 	maxQUICMsgLen     = 2048
@@ -65,6 +71,92 @@ func deriveQUICAuthToken(pub []byte) string {
 	h.Write([]byte("mio-v4-quic-auth"))
 	h.Write(pub)
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+// QUICPeerCertHash 计算客户端收到的服务端叶证书 SHA-256 指纹，用于信道绑定。
+func QUICPeerCertHash(cs tls.ConnectionState) ([]byte, error) {
+	if len(cs.PeerCertificates) == 0 {
+		return nil, errors.New("missing MIO QUIC server certificate")
+	}
+	sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+	return sum[:], nil
+}
+
+// QUICServerCertHash 计算服务端配置中叶证书的 SHA-256 指纹，用于信道绑定。
+func QUICServerCertHash(tlsConf *tls.Config) ([]byte, error) {
+	if tlsConf == nil || len(tlsConf.Certificates) == 0 || len(tlsConf.Certificates[0].Certificate) == 0 {
+		return nil, errors.New("missing MIO QUIC server certificate")
+	}
+	sum := sha256.Sum256(tlsConf.Certificates[0].Certificate[0])
+	return sum[:], nil
+}
+
+// GenerateQUICAuthNonce 生成 16 字节随机 nonce 及其无填充 base64url 编码。
+func GenerateQUICAuthNonce() ([]byte, string, error) {
+	raw := make([]byte, quicAuthNonceLen)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, "", err
+	}
+	return raw, base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// DecodeQUICAuthNonce 解码并校验 16 字节的客户端认证 nonce。
+func DecodeQUICAuthNonce(encoded string) ([]byte, error) {
+	enc := base64.RawURLEncoding.Strict()
+	if len(encoded) != enc.EncodedLen(quicAuthNonceLen) {
+		return nil, ErrInvalidRequest
+	}
+	raw, err := enc.DecodeString(encoded)
+	if err != nil || len(raw) != quicAuthNonceLen {
+		return nil, ErrInvalidRequest
+	}
+	return raw, nil
+}
+
+func quicAuthBindingMessage(certHash, nonce []byte) []byte {
+	msg := make([]byte, 0, len(quicBindingLabel)+len(certHash)+len(nonce))
+	msg = append(msg, quicBindingLabel...)
+	msg = append(msg, certHash...)
+	msg = append(msg, nonce...)
+	return msg
+}
+
+// SignQUICAuthBinding 使用服务端 Ed25519 私钥对服务端证书指纹与客户端 nonce 签名。
+func SignQUICAuthBinding(privateKey string, certHash, nonce []byte) (string, error) {
+	if len(certHash) != sha256.Size {
+		return "", ErrInvalidRequest
+	}
+	seed, err := decodeKey(privateKey)
+	if err != nil {
+		return "", err
+	}
+	defer clear(seed[:])
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	sig := ed25519.Sign(priv, quicAuthBindingMessage(certHash, nonce))
+	return base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// VerifyQUICAuthBinding 使用预共享服务端 Ed25519 公钥验证证书指纹与 nonce 的绑定签名。
+func VerifyQUICAuthBinding(publicKey string, certHash, nonce []byte, sigEncoded string) error {
+	if len(certHash) != sha256.Size {
+		return errors.New("invalid MIO QUIC cert hash length")
+	}
+	pub, err := decodeKey(publicKey)
+	if err != nil {
+		return err
+	}
+	enc := base64.RawURLEncoding.Strict()
+	if len(sigEncoded) != enc.EncodedLen(ed25519.SignatureSize) {
+		return errors.New("invalid MIO QUIC auth signature length")
+	}
+	sig, err := enc.DecodeString(sigEncoded)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return errors.New("invalid MIO QUIC auth signature encoding")
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pub[:]), quicAuthBindingMessage(certHash, nonce), sig) {
+		return errors.New("mismatched MIO QUIC server auth signature")
+	}
+	return nil
 }
 
 // RandomAuthPadding 生成用于 HTTP/3 协商头的随机 ASCII 填充字符串。

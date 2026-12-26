@@ -59,17 +59,17 @@ func TestQUICServerTLSWithCert(t *testing.T) {
 	pub := base64.RawURLEncoding.EncodeToString(pubRaw)
 	priv := base64.RawURLEncoding.EncodeToString(privRaw.Seed())
 
-	// 留空时默认自签，客户端预共享公钥校验通过。
+	// 留空时默认生成标准 ECDSA P-256 自签证书。
 	selfConf, err := QUICServerTLSWithCert(priv, "example.com", "", "")
 	if err != nil {
 		t.Fatalf("self-signed failed: %v", err)
 	}
-	cliConf, err := QUICClientTLS(pub, "example.com")
+	leaf, err := x509.ParseCertificate(selfConf.Certificates[0].Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cliConf.VerifyPeerCertificate(selfConf.Certificates[0].Certificate, nil); err != nil {
-		t.Fatalf("client rejected matching self-signed cert: %v", err)
+	if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
+		t.Fatalf("expected ECDSA self-signed cert, got %T", leaf.PublicKey)
 	}
 
 	// 只传一个路径应报错。
@@ -80,13 +80,33 @@ func TestQUICServerTLSWithCert(t *testing.T) {
 		t.Fatal("expected error when only keyFile is set")
 	}
 
-	// 加载自定义路径的 ECDSA 自签证书：服务端加载成功，但客户端既不匹配公钥也不受系统 CA 信任，必须拒连。
+	// 加载自定义路径的证书成功，并验证证书指纹 + Ed25519 绑定签名。
 	certFile, keyFile := writeTempSelfSignedCert(t, "example.com")
 	customConf, err := QUICServerTLSWithCert(priv, "example.com", certFile, keyFile)
 	if err != nil {
 		t.Fatalf("custom cert load failed: %v", err)
 	}
-	if err := cliConf.VerifyPeerCertificate(customConf.Certificates[0].Certificate, nil); err == nil {
-		t.Fatal("expected client to reject untrusted custom cert")
+	certHash, err := QUICServerCertHash(customConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, encodedNonce, err := GenerateQUICAuthNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeQUICAuthNonce(encodedNonce); err != nil {
+		t.Fatalf("decode nonce failed: %v", err)
+	}
+	sig, err := SignQUICAuthBinding(priv, certHash, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyQUICAuthBinding(pub, certHash, nonce, sig); err != nil {
+		t.Fatalf("verify valid binding failed: %v", err)
+	}
+	badHash := append([]byte(nil), certHash...)
+	badHash[0] ^= 0xff
+	if err := VerifyQUICAuthBinding(pub, badHash, nonce, sig); err == nil {
+		t.Fatal("expected verify to fail on tampered cert hash")
 	}
 }
