@@ -28,6 +28,8 @@ func DefaultQUICConfig() *quic.Config {
 		KeepAlivePeriod:                10 * time.Second,
 		EnableDatagrams:                true,
 		Allow0RTT:                      false,
+		// 仅作用于服务端：端口跳跃换源端口时直接切换对端地址，避免触发连接迁移重置在途包、RTT 并将 Cubo 覆盖为 NewReno。
+		DisablePathManager: true,
 	}
 }
 

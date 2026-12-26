@@ -22,7 +22,7 @@ const (
 	minPacingBps       uint64 = 65536
 	initialCwndPackets        = 32
 	defaultInitRTTUs          = 60_000
-	Version                   = "v2.0.6"
+	Version                   = "v2.0.7"
 )
 
 // Use 在 QUIC 连接上安装用户态 cubo 拥塞控制器。
@@ -223,7 +223,7 @@ func (s *Sender) OnPacketSent(
 			s.core.pressure, s.pressure = 0, 0
 			// 巡航窗口可达数倍 BDP，不能直接以整个窗口推算重启速率。
 			floorRate := initialCwndPackets * uint64(s.maxDatagramSize) * usecPerSec / uint64(refRTT)
-			if s.InSlowStart() && s.core.start.limit == 0 {
+			if s.InSlowStart() && s.core.start.ceiling == 0 {
 				floorRate = initialRate(uint32(s.maxDatagramSize), refRTT)
 			}
 			s.pacingRate = max(uint64(s.core.bw)*64, floorRate)
@@ -322,7 +322,9 @@ func (s *Sender) OnCongestionEventEx(
 	}
 
 	in := ackIn{
-		now: uint32(nowUs), rtt: uint32(max(rttUs, 0)), srtt: srttUs, interval: uint32(max(rs.intervalUs, 0)), mss: mss,
+		now: uint32(nowUs), rtt: uint32(max(rttUs, 0)), srtt: srttUs,
+		sendSpan: uint32(max(rs.sendSpanUs, 0)), ackSpan: uint32(max(rs.ackSpanUs, 0)),
+		interval: uint32(max(rs.intervalUs, 0)), mss: mss,
 		delivered: s.sampler.deliveredPkts, prior: rs.priorDelivered, acked: rs.ackedPkts, lost: uint32(rs.losses),
 		sample: rs.deliveredPkts, sampleLost: rs.sampleLost, bytes: rs.deliveredBytes,
 		pace: s.pacerRateBps(), limit: s.maxPacingRate.Load(), flight: s.bytesToPacketsCeil(inFlight),

@@ -1,3 +1,9 @@
+## 2026-12-26 17:32:00 UTC+0800
+
+> 端口跳跃导致服务端 Cubo 被替换为 NewReno
+
+`HyNetworks/quic-go` 在服务端 `DisablePathManager == false` 时，客户端端口跳跃（换源端口）会触发连接迁移并调用 `sentPacketHandler.MigratedPath`。该函数不仅会标丢全部在途包、清空 RTT 和重置 MTU，还会直接把 `h.congestion` 覆盖为 `congestion.NewRenoSender`，永久卸载服务端安装的 Cubo，导致跨境丢包线路吞吐跌至 ~100 Mbps。服务端配置必须保持 `DisablePathManager: true`，升级 `quic-go` 时需复查 `MigratedPath` 并运行 `TestPortJumpKeepsCongestionControl`。
+
 ## 2026-12-24 17:52:03 UTC+0800
 
 > 端口跳跃与四流代理模拟

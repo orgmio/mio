@@ -9,11 +9,11 @@ func TestPolicerRefill(t *testing.T) {
 	}
 	a := ackIn{now: 200000, flight: 600}
 	below := c
-	below.decide(&a, 500, false, false, 109999, 109999, false)
+	below.decide(&a, 500, false, false, 109999, 109999, false, false)
 	if !below.soft || below.phase != phaseDrain {
 		t.Fatal("未达目标且有排队时应保留限速并排空")
 	}
-	c.decide(&a, 500, false, false, 110000, 110000, false)
+	c.decide(&a, 500, false, false, 110000, 110000, false, false)
 	if c.soft || c.phase != phaseActiveProbe || c.probeGain() != 320 {
 		t.Fatal("未恢复探测")
 	}
@@ -22,7 +22,7 @@ func TestPolicerRefill(t *testing.T) {
 func TestRecoveryBurst(t *testing.T) {
 	c := coreState{bw: 100000, rtt: 100000}
 	a := ackIn{state: caRecovery, rtt: 105000, interval: 105000, acked: 64, sample: 640, bytes: 640 * 1200, mss: 1200, sampleLost: 170, pace: 20000000}
-	if got := c.sampleRate(&a); got != deliveryRate(a.bytes, a.interval) {
+	if got := c.sampleRate(&a, nil); got != deliveryRate(a.bytes, a.interval) {
 		t.Fatal(got)
 	}
 }
@@ -30,7 +30,7 @@ func TestRecoveryBurst(t *testing.T) {
 func TestRetransmitBudget(t *testing.T) {
 	c := coreState{phase: phaseActiveProbe, step: 1, rtt: 100000}
 	a := ackIn{state: caRecovery, rtt: 100000, interval: 100000, acked: 100, sample: 100, bytes: 120000, mss: 1200, sampleLost: 1, pace: 1206000}
-	if got := c.sampleRate(&a); got != uint32(a.pace/64) {
+	if got := c.sampleRate(&a, nil); got != uint32(a.pace/64) {
 		t.Fatal(got)
 	}
 }
@@ -49,7 +49,7 @@ func TestRecoveryProbeLimits(t *testing.T) {
 	a.limit = 110000 * 64
 	check(110000 * 64)
 	a.limit = 0
-	a.srtt = 136000
+	a.srtt = 126000
 	check(100000 * 64)
 	a.srtt = c.rtt
 	c.prev.persist = true
@@ -84,7 +84,7 @@ func TestRecoveryProbe(t *testing.T) {
 			if c.phase != phaseFastStart || a.pace != 156250*startupGain/4 {
 				t.Fatalf("非拥塞恢复期未维持快启动，速率 %d", a.pace)
 			}
-			a.srtt = 136000
+			a.srtt = 126000
 			tick(760, 40)
 			if c.bw != 156250 || a.pace != 10000000 {
 				t.Fatal("拥塞恢复期未停止加速或重传补偿抬高了峰值")
@@ -213,7 +213,7 @@ func TestProbeBackoff(t *testing.T) {
 	advance := func(delta uint32, bw uint32, want phase) {
 		t.Helper()
 		a.now += delta
-		c.decide(&a, 100, false, false, bw, bw, false)
+		c.decide(&a, 100, false, false, bw, bw, false, false)
 		if c.phase != want {
 			t.Fatalf("时间 %d，阶段 %d，期望 %d", a.now, c.phase, want)
 		}
@@ -280,5 +280,51 @@ func TestProbeOverflow(t *testing.T) {
 	c.raw--
 	if got := c.probeGain(); got != 574 {
 		t.Fatalf("随机丢包时探测增益 %d", got)
+	}
+}
+
+func TestFlatRTTOverflowLightDrain(t *testing.T) {
+	// 1. 交付明显增长或低随机丢包（~3%）不应误判溢出。
+	grow := coreState{phase: phaseFastStart, step: 1, rtt: 100000, bw: 250000, next: 0}
+	ga := ackIn{
+		now: 200000, rtt: 100000, srtt: 100000, ackSpan: 100000, interval: 100000, mss: 1250,
+		delivered: 2600, prior: 0, acked: 2600, sample: 2600, lost: 80, sampleLost: 80,
+		bytes: 2600 * 1250, pace: 500000 * 64 * 2, flight: 3200, cwnd: 4000,
+	}
+	grow.onAck(&ga)
+	if grow.phase != phaseFastStart {
+		t.Fatalf("起速增长期间低随机丢包误触发溢出 phase=%d", grow.phase)
+	}
+
+	// 2. 平直 RTT 撞顶（raw≈bw）、探测丢包超 8% 且在途 > 1.1 BDP 时，应直接触发轻排空。
+	c := coreState{phase: phaseActiveProbe, step: 2, rtt: 100000, bw: 507812, next: 0}
+	a := ackIn{
+		now: 200000, rtt: 100000, srtt: 100000, ackSpan: 100000, interval: 100000, mss: 1250,
+		delivered: 2600, prior: 0, acked: 2600, sample: 2600, lost: 400, sampleLost: 400,
+		bytes: 2600 * 1250, pace: 507812 * 64 * 2, flight: 3200, cwnd: 4000,
+	}
+	out := c.onAck(&a)
+	if c.phase != phaseDrain || c.slow || c.start.delivery == 0 {
+		t.Fatalf("平直 RTT 探测溢出未进轻排空 phase=%d slow=%v delivery=%d", c.phase, c.slow, c.start.delivery)
+	}
+	wantPace := uint64(c.start.delivery) * 240 / 4
+	if out.pace != wantPace {
+		t.Fatalf("轻排空速率=%d，期望 %d", out.pace, wantPace)
+	}
+}
+
+func TestCruisePersistAndRefRTTRefresh(t *testing.T) {
+	c := coreState{phase: phaseCruise, step: 1, rtt: 100000, bw: 100000, since: 0, prev: feedback{persist: true}}
+	a := ackIn{now: 200000, rtt: 130000, srtt: 130000, acked: 1, mss: 1250, cwnd: 200}
+	c.decide(&a, 100, true, false, 100000, 100000, false, false)
+	if c.phase != phaseDrain {
+		t.Fatalf("巡航持续高排队未主动排空 phase=%d", c.phase)
+	}
+
+	r := coreState{phase: phaseRefRTT, step: 1, rtt: 100000, bw: 100000, since: 50_000_000, refreshed: 0, tried: true}
+	ra := ackIn{now: 50_300_000, rtt: 120000, srtt: 120000, acked: 1, mss: 1250, cwnd: 200}
+	r.decide(&ra, 100, false, false, 100000, 100000, false, false)
+	if r.phase != phaseCruise || r.refreshed != ra.now || r.tried {
+		t.Fatalf("REF_RTT 未刷新时间戳 phase=%d refreshed=%d tried=%v", r.phase, r.refreshed, r.tried)
 	}
 }

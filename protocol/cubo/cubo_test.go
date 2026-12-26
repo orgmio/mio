@@ -70,7 +70,7 @@ func TestCuboRecoverySsthreshNoStaleSlam(t *testing.T) {
 }
 
 func TestCuboRestrictedNoSelfLock(t *testing.T) {
-	c := coreState{bw: 100000, round: round{peak: 60000, echo: true, delivered: 50, high: 50, measured: 50}}
+	c := coreState{bw: 100000, refresh: true, round: round{peak: 60000, echo: true, delivered: 50, high: 50, measured: 50}}
 	c.finish(&ackIn{})
 	if c.suspect != 0 || c.bw != 100000 {
 		t.Fatalf("自限速触发降容 %+v", c)
@@ -80,7 +80,7 @@ func TestCuboRestrictedNoSelfLock(t *testing.T) {
 func TestCuboSparseLossRefillNoDeadzone(t *testing.T) {
 	c := coreState{phase: phaseActiveProbe, step: 1, rtt: 100000, bw: 100000}
 	a := ackIn{state: caRecovery, acked: 10, rtt: 108000, interval: 108000, mss: 1200, bytes: 12000, sample: 10, sampleLost: 1, lost: 1, pace: 6400000}
-	if got := c.sampleRate(&a); got != deliveryRate(13200, 108000) {
+	if got := c.sampleRate(&a, nil); got != deliveryRate(13200, 108000) {
 		t.Fatal(got)
 	}
 }

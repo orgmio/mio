@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const Version = "4.1.6"
+const Version = "4.1.7"
 
 func Major(version string) (byte, error) {
 	major, _, ok := strings.Cut(version, ".")

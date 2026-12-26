@@ -167,6 +167,8 @@ type rateSample struct {
 	priorDelivered uint32
 	deliveredPkts  uint32
 	deliveredBytes uint64
+	sendSpanUs     int32
+	ackSpanUs      int32
 	intervalUs     int32
 	rttUs          int32
 	ackedPkts      uint32
@@ -306,6 +308,12 @@ func (r *rateSampler) onCongestionEvent(
 
 	sndUs := anchor.sentTime.Sub(anchor.firstSentTime).Microseconds()
 	ackUs := eventTime.Sub(anchor.deliveredTime).Microseconds()
+	if sndUs > 0 {
+		rs.sendSpanUs = int32(min(sndUs, 0x7fffffff))
+	}
+	if ackUs > 0 {
+		rs.ackSpanUs = int32(min(ackUs, 0x7fffffff))
+	}
 	intervalUs := max(sndUs, ackUs)
 	if intervalUs <= 0 {
 		return rs
