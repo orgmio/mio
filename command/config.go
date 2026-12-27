@@ -139,6 +139,7 @@ func (cfg *config) validate() error {
 		case (in.QUICCert == "") != (in.QUICKey == ""):
 			return errors.New("inbounds.quic_cert and inbounds.quic_key must both be set")
 		}
+		in.Dest = normalizeHost(in.Dest)
 	}
 	if out := cfg.Out; out != nil {
 		out.Transport = cmp.Or(out.Transport, "auto")
@@ -164,6 +165,7 @@ func (cfg *config) validate() error {
 		case !validKey(out.PublicKey, ed25519.PublicKeySize):
 			return errors.New("outbounds.public_key must be a 32-byte Ed25519 public key in unpadded base64url")
 		}
+		out.Dest = normalizeHost(out.Dest)
 	}
 	return nil
 }
@@ -179,6 +181,13 @@ func validKey(s string, size int) bool {
 	}
 	key, err := enc.DecodeString(s)
 	return err == nil && len(key) == size
+}
+
+func normalizeHost(host string) string {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return host
+	}
+	return strings.TrimSuffix(host, ".")
 }
 
 func validHost(host string) bool {

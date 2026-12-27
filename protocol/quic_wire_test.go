@@ -3,10 +3,14 @@ package protocol
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/apernet/quic-go"
 )
 
 func TestDefraggerFullTable(t *testing.T) {
@@ -171,6 +175,92 @@ func TestDefraggerConcurrent(t *testing.T) {
 	wg.Wait()
 	if len(completed) != 1 || !bytes.Equal(<-completed, want) {
 		t.Fatal("expected exactly one packet in fragment order")
+	}
+}
+
+func TestDefraggerLimitsAndAddrConsistency(t *testing.T) {
+	df := NewDefragger()
+	// 1. 同一 (SessionID, PacketID) 后续分片地址不一致应被忽略，不污染原重组。
+	df.Feed(QUICDatagram{SessionID: 1, PacketID: 10, FragID: 0, FragCount: 2, Addr: "127.0.0.1:53", Payload: []byte("hello")})
+	if _, _, ok := df.Feed(QUICDatagram{SessionID: 1, PacketID: 10, FragID: 1, FragCount: 2, Addr: "127.0.0.2:53", Payload: []byte("evil")}); ok {
+		t.Fatal("地址不一致的分片不应完成重组")
+	}
+	gotAddr, got, ok := df.Feed(QUICDatagram{SessionID: 1, PacketID: 10, FragID: 1, FragCount: 2, Addr: "127.0.0.1:53", Payload: []byte("world")})
+	if !ok || gotAddr != "127.0.0.1:53" || string(got) != "helloworld" {
+		t.Fatalf("原分片被异常污染: ok=%v addr=%q got=%q", ok, gotAddr, got)
+	}
+
+	// 2. 单包累计长度超过最大 UDP 载荷应被拒绝并清理条目。
+	bigChunk := make([]byte, 33000)
+	df.Feed(QUICDatagram{SessionID: 2, PacketID: 1, FragID: 0, FragCount: 2, Addr: "127.0.0.1:53", Payload: bigChunk})
+	if _, _, ok := df.Feed(QUICDatagram{SessionID: 2, PacketID: 1, FragID: 1, FragCount: 2, Addr: "127.0.0.1:53", Payload: bigChunk}); ok {
+		t.Fatal("超 65535 字节单包不应完成重组")
+	}
+	if len(df.entries) != 0 || df.totalBytes != 0 {
+		t.Fatalf("超限单包未清理: entries=%d totalBytes=%d", len(df.entries), df.totalBytes)
+	}
+
+	// 3. 总分片缓存不得超过 defragMaxTotalBytes，超限时淘汰最老条目。
+	chunk := make([]byte, 16384)
+	for i := range 300 {
+		df.Feed(QUICDatagram{SessionID: 3, PacketID: uint16(i), FragID: 0, FragCount: 2, Addr: "127.0.0.1:53", Payload: chunk})
+	}
+	if df.totalBytes > defragMaxTotalBytes {
+		t.Fatalf("总缓存超限: got %d want <= %d", df.totalBytes, defragMaxTotalBytes)
+	}
+	if df.entries[defragKey{3, 0}] != nil {
+		t.Fatal("最老条目未被淘汰")
+	}
+}
+
+func TestSendDatagramAdaptiveAndTooLarge(t *testing.T) {
+	payload := bytes.Repeat([]byte("m"), 2500)
+	var pid atomic.Uint32
+	var maxDgram atomic.Int32
+	maxDgram.Store(defaultDatagramMT)
+
+	var sent [][]byte
+	const pathLimit = 800
+	err := SendDatagramAdaptive(func(p []byte) error {
+		if len(p) > pathLimit {
+			return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: pathLimit}
+		}
+		sent = append(sent, bytes.Clone(p))
+		return nil
+	}, 9, &pid, []byte("127.0.0.1:5353"), payload, &maxDgram)
+	if err != nil {
+		t.Fatalf("自适应重分片发送失败: %v", err)
+	}
+	if got := maxDgram.Load(); got != pathLimit {
+		t.Fatalf("maxDgram 未下调: got %d want %d", got, pathLimit)
+	}
+	df := NewDefragger()
+	var gotAddr string
+	var gotPayload []byte
+	var complete bool
+	for _, raw := range sent {
+		d, err := DecodeDatagram(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotAddr, gotPayload, complete = df.Feed(d)
+	}
+	if !complete || gotAddr != "127.0.0.1:5353" || !bytes.Equal(gotPayload, payload) {
+		t.Fatalf("自适应重分片重组失败: complete=%v addr=%q len=%d", complete, gotAddr, len(gotPayload))
+	}
+
+	// 超最大分片容量应返回 ErrDatagramTooLarge。
+	var smallMax atomic.Int32
+	smallMax.Store(64)
+	err = SendDatagramAdaptive(func([]byte) error { return nil }, 9, &pid, []byte("127.0.0.1:5353"), make([]byte, 30000), &smallMax)
+	if !errors.Is(err, ErrDatagramTooLarge) {
+		t.Fatalf("超限错误未包装 ErrDatagramTooLarge: %v", err)
+	}
+
+	// H2 UDP 帧编码超限也应返回 ErrDatagramTooLarge。
+	var dst [maxUDPPayload + 64]byte
+	if _, err := EncodeUDPFrame(dst[:], "127.0.0.1:53", make([]byte, maxUDPPayload+1)); !errors.Is(err, ErrDatagramTooLarge) {
+		t.Fatalf("EncodeUDPFrame 未包装 ErrDatagramTooLarge: %v", err)
 	}
 }
 

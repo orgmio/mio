@@ -14,7 +14,7 @@ type startup struct {
 	windows   uint8
 	excess    uint8
 	queueTick uint8
-	sampled   uint32
+	sampled   uint64
 	bytes     uint64
 	delivery  uint32 // 64 字节/秒
 	ceiling   uint64 // 字节/秒
@@ -40,22 +40,26 @@ func (s *startup) brake(a *ackIn, base uint32, ph phase, roundLost uint32) bool 
 	if a.acked == 0 || base == 0 || a.rtt == 0 {
 		return false
 	}
+	if !s.sampling || a.now < s.sampled {
+		*s = startup{sampling: true, sampled: a.now, bytes: a.totalBytes}
+		return false
+	}
 	span := a.now - s.sampled
-	if !s.sampling || span > base/2 || a.totalBytes < s.bytes {
+	if span > uint64(base)/2 || a.totalBytes < s.bytes {
 		*s = startup{sampling: true, sampled: a.now, bytes: a.totalBytes}
 		return false
 	}
 	// 将排队起点编码为本采样窗内的 1/16 RTT 刻度，向上取整。
-	unit := max(1, base/16)
+	unit := uint64(max(1, base/16))
 	rising := uint64(a.rtt) >= uint64(base)+max(2000, uint64(base)/40)
-	sustained := rising && s.queued && span >= (uint32(s.queueTick)+1)*unit
+	sustained := rising && s.queued && span >= uint64(uint32(s.queueTick)+1)*unit
 	signal := (rising && s.queued) || roundLost > 0 || a.lost > 0
 	if rising && !s.queued {
-		s.queueTick = uint8(min((uint64(span)+uint64(unit)-1)/uint64(unit), 255))
+		s.queueTick = uint8(min((span+unit-1)/unit, 255))
 	}
 	s.queued = rising
-	if span >= max(1, base/samplesPerRTT) {
-		v := deliveryRate(a.totalBytes-s.bytes, span)
+	if span >= uint64(max(1, base/samplesPerRTT)) {
+		v := deliveryRate(a.totalBytes-s.bytes, sat(span))
 		prev := s.delivery
 		s.sampled = a.now
 		s.bytes = a.totalBytes

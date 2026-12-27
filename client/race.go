@@ -6,7 +6,37 @@ import (
 	"io"
 	"net"
 	"time"
+
+	"github.com/orgmio/mio/v2/protocol"
 )
+
+func (r *Router) shouldDelayRace() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// 处于 QUIC_BROKEN 时一律走带滞回校验的后台探针恢复，不绕过滞回直接竞速晋升。
+	if r.closed || !r.knownQUIC || r.quic != nil || r.state == StateQUICBroken {
+		return false
+	}
+	return true
+}
+
+func (r *Router) raceDelay() time.Duration {
+	r.mu.Lock()
+	rtt := r.lastHandshakeRTT
+	maxDelay := r.cfg.MaxRaceDelay
+	r.mu.Unlock()
+	if rtt <= 0 {
+		return min(maxDelay, 150*time.Millisecond)
+	}
+	delay := time.Duration(float64(rtt) * 1.5)
+	if delay > maxDelay {
+		return maxDelay
+	}
+	if delay < time.Millisecond {
+		return time.Millisecond
+	}
+	return delay
+}
 
 // 仅当前轮仍在握手时允许 TCP 胜出触发退避。已发布的会话可能已经承载其他流。
 func (r *Router) loseRace(f *quicFlight) {
@@ -84,6 +114,9 @@ func racePath[T io.Closer](ctx context.Context, r *Router, open func(context.Con
 			}
 			if ctx.Err() != nil {
 				return zero, ctx.Err()
+			}
+			if errors.Is(res.err, protocol.ErrRemoteDial) {
+				return zero, res.err
 			}
 			if !res.tcp {
 				r.loseRace(f)

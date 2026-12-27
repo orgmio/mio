@@ -21,13 +21,15 @@ import (
 	"github.com/orgmio/mio/v2/protocol/cubo"
 )
 
+const defaultQUICStreamTimeout = 5 * time.Second
+
 // QUICSession 表示一条已完成公钥验证与 HTTP/3 /auth 协商的 QUIC 代理会话。
 type QUICSession struct {
 	conn       *quic.Conn
 	sender     *cubo.Sender
 	h3cc       *http3.ClientConn
 	udpEnabled bool
-	maxDgram   int
+	maxDgram   atomic.Int32
 
 	nextSessionID atomic.Uint32
 	nextPacketID  atomic.Uint32
@@ -37,6 +39,13 @@ type QUICSession struct {
 	defragger   *Defragger
 
 	closed atomic.Bool
+}
+
+func formatHostForURL(host string) string {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+		return "[" + host + "]"
+	}
+	return host
 }
 
 // DialQUIC 建立 QUIC 连接、安装 cubo 拥塞控制并通过 HTTP/3 /auth 完成模式协商。
@@ -80,13 +89,14 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 		return nil, err
 	}
 
-	authURL := &url.URL{Scheme: "https", Host: dest, Path: AuthPath}
+	authHost := formatHostForURL(dest)
+	authURL := &url.URL{Scheme: "https", Host: authHost, Path: AuthPath}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, authURL.String(), nil)
 	if err != nil {
 		_ = conn.CloseWithError(QUICCloseErrProtocolError, "")
 		return nil, err
 	}
-	req.Host = dest
+	req.Host = authHost
 	req.Header.Set(HeaderAuth, authToken)
 	req.Header.Set(HeaderAuthNonce, nonceEncoded)
 	req.Header.Set(HeaderCCRX, strconv.FormatUint(rxBps, 10))
@@ -117,10 +127,10 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 		sender:      sender,
 		h3cc:        h3cc,
 		udpEnabled:  udpEnabled,
-		maxDgram:    defaultDatagramMT,
 		udpSessions: make(map[uint32]*QUICUDP),
 		defragger:   NewDefragger(),
 	}
+	s.maxDgram.Store(defaultDatagramMT)
 	if udpEnabled {
 		go s.recvDatagramLoop()
 	}
@@ -162,6 +172,11 @@ func (s *QUICSession) DialTCP(ctx context.Context, addr string) (net.Conn, error
 	if s.Closed() {
 		return nil, net.ErrClosed
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultQUICStreamTimeout)
+		defer cancel()
+	}
 	str, err := s.conn.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
@@ -186,9 +201,9 @@ func (s *QUICSession) DialTCP(ctx context.Context, addr string) (net.Conn, error
 		str.CancelRead(0)
 		str.CancelWrite(0)
 		if msg == "" {
-			msg = "remote dial failed"
+			return nil, ErrRemoteDial
 		}
-		return nil, errors.New(msg)
+		return nil, fmt.Errorf("%w: %s", ErrRemoteDial, msg)
 	}
 	if !stop() {
 		return nil, ctx.Err()
@@ -327,8 +342,7 @@ func (u *QUICUDP) Send(addr string, payload []byte) error {
 		return net.ErrClosed
 	default:
 	}
-	pktID := uint16(u.session.nextPacketID.Add(1))
-	return SendFragmentedDatagram(u.session.conn.SendDatagram, u.id, pktID, addr, payload, u.session.maxDgram)
+	return SendDatagramAdaptive(u.session.conn.SendDatagram, u.id, &u.session.nextPacketID, []byte(addr), payload, &u.session.maxDgram)
 }
 
 func (u *QUICUDP) Receive(buf []byte) (int, netip.AddrPort, error) {
@@ -382,5 +396,7 @@ func (c *quicStreamConn) CloseWrite() error    { return c.Stream.Close() }
 
 func (c *quicStreamConn) Close() error {
 	c.Stream.CancelRead(0)
+	// 先用立即过期的写超时唤醒阻塞在流控窗口上的并发 Write，再发 FIN，避免泄露写协程。
+	_ = c.Stream.SetWriteDeadline(time.Now())
 	return c.Stream.Close()
 }

@@ -1,7 +1,6 @@
 package cubo
 
 import (
-	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -71,7 +70,7 @@ func NewSender(initialMaxDatagramSize congestion.ByteCount) *Sender {
 		initialMaxDatagramSize = congestion.InitialPacketSize
 	}
 	s := &Sender{
-		core:            coreState{step: 1, since: uint32(usecPerSec), refreshed: uint32(usecPerSec)},
+		core:            coreState{step: 1, since: usecPerSec, refreshed: usecPerSec},
 		sampler:         newRateSampler(),
 		maxDatagramSize: initialMaxDatagramSize,
 		cwnd:            initialCwndPackets,
@@ -314,7 +313,7 @@ func (s *Sender) OnCongestionEventEx(
 	}
 
 	if s.caState == caLoss {
-		s.core.enter(uint32(nowUs), phaseDrain, true)
+		s.core.enter(nowUs, phaseDrain, true)
 	}
 	s.updateRecovery(ackedPackets, rs.largestLost)
 	if s.caState == caLoss || rs.ackedPkts == 0 && rs.losses == 0 {
@@ -322,7 +321,7 @@ func (s *Sender) OnCongestionEventEx(
 	}
 
 	in := ackIn{
-		now: uint32(nowUs), rtt: uint32(max(rttUs, 0)), srtt: srttUs,
+		now: nowUs, rtt: uint32(max(rttUs, 0)), srtt: srttUs,
 		sendSpan: uint32(max(rs.sendSpanUs, 0)), ackSpan: uint32(max(rs.ackSpanUs, 0)),
 		interval: uint32(max(rs.intervalUs, 0)), mss: mss,
 		delivered: s.sampler.deliveredPkts, prior: rs.priorDelivered, acked: rs.ackedPkts, lost: uint32(rs.losses),
@@ -384,10 +383,7 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 }
 
 func (s *Sender) SetMaxDatagramSize(size congestion.ByteCount) {
-	if size < s.maxDatagramSize {
-		panic(fmt.Sprintf("congestion BUG: decreased max datagram size from %d to %d", s.maxDatagramSize, size))
-	}
-	if size == s.maxDatagramSize {
+	if size <= 0 || size == s.maxDatagramSize {
 		return
 	}
 	oldSize := uint64(s.maxDatagramSize)

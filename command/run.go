@@ -43,7 +43,7 @@ func Run() *cobra.Command {
 				Level:     cfg.Log.Level,
 				Output:    cfg.Log.Output,
 				Timestamp: cfg.Log.Timestamp,
-			})
+			}, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
@@ -118,9 +118,14 @@ func startInbound(ctx context.Context, in *inbound, wg *sync.WaitGroup, report f
 			return fmt.Errorf("init TCP server: %w", err)
 		}
 		protoSrv.SetDest(in.Dest)
-		slog.Info("TCP inbound listening", "addr", listenAddr, "dest", destAddr)
+		rawLn, err := new(net.ListenConfig).Listen(ctx, "tcp", listenAddr)
+		if err != nil {
+			return fmt.Errorf("listen TCP %s: %w", listenAddr, err)
+		}
+		tcpLn := rawLn.(*net.TCPListener)
+		slog.Info(fmt.Sprintf("inbound/tcp: listening on %s (dest %s)", listenAddr, destAddr))
 		wg.Go(func() {
-			err := mioserver.Listen(ctx, listenAddr, destAddr, func() mioserver.Session {
+			err := mioserver.Serve(ctx, tcpLn, destAddr, func() mioserver.Session {
 				return protoSrv.Session()
 			})
 			report(err)
@@ -140,16 +145,16 @@ func startInbound(ctx context.Context, in *inbound, wg *sync.WaitGroup, report f
 		ln, err := listenQUICAddr(listenAddr, tlsConf)
 		if err != nil {
 			if in.Transport == "auto" {
-				slog.Warn("UDP inbound unavailable, continuing with TCP only", "addr", listenAddr, "err", err)
+				slog.Warn(fmt.Sprintf("inbound/quic: unavailable on %s, continuing with TCP only: %v", listenAddr, err))
 				return nil
 			}
 			return fmt.Errorf("listen QUIC %s: %w", listenAddr, err)
 		}
-		slog.Info("QUIC inbound listening", "addr", listenAddr, "dest", destAddr)
+		slog.Info(fmt.Sprintf("inbound/quic: listening on %s (dest %s)", listenAddr, destAddr))
 		wg.Go(func() {
 			err := mioserver.ServeQUIC(ctx, ln, in.Dest, destAddr, in.PrivateKey, certHash, nil)
 			if in.Transport == "auto" && ctx.Err() == nil {
-				slog.Warn("QUIC inbound stopped, continuing with TCP only", "err", err)
+				slog.Warn(fmt.Sprintf("inbound/quic: stopped, continuing with TCP only: %v", err))
 				return
 			}
 			report(err)
@@ -182,7 +187,7 @@ func startOutbound(ctx context.Context, out *outbound, wg *sync.WaitGroup, repor
 		_ = router.Close()
 		return fmt.Errorf("listen SOCKS5 %s: %w", socksAddr, err)
 	}
-	slog.Info("SOCKS5 outbound listening", "addr", socksAddr, "server", serverAddr, "transport", out.Transport)
+	slog.Info(fmt.Sprintf("outbound/socks5: listening on %s (server %s, transport %s)", socksAddr, serverAddr, out.Transport))
 
 	wg.Go(func() {
 		stop := context.AfterFunc(ctx, func() {

@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 // 回归测试：并发重连 QUIC 时必须去重，不能触发多次重复握手。
@@ -441,4 +443,330 @@ func TestRouterIgnoresStaleQuality(t *testing.T) {
 	if r.State() != StateQUICBroken {
 		t.Fatal("新确认携带的持续高延迟未触发降级")
 	}
+}
+
+// 回归测试：BaseBackoff < ProbeTimeout 时，跨冷却期完成的旧 autoPromote 握手不得绕过滞回校验直接上线。
+func TestRouterBrokenProbeDoesNotBypassHysteresisOnSharedFlight(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	poorQUIC := &qualityPath{fakePath: fakePath{name: "poor-quic"}}
+	poorQUIC.setStats(LinkStats{Acked: 50, Lost: 0, SRTT: 200 * time.Millisecond, MinRTT: 200 * time.Millisecond})
+
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               &fakePath{name: "tcp"},
+		BaseBackoff:       20 * time.Millisecond,
+		ProbeTimeout:      5 * time.Second,
+		MaxRaceDelay:      time.Millisecond,
+		RecoverRTTMult:    1.5,
+		HealthInterval:    time.Hour,
+		DisableNetMonitor: true,
+		Now:               getNow,
+		DialQUIC: func(ctx context.Context) (PathSession, error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return poorQUIC, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// 先建立 30ms 基线 RTT 并让旧会话失效，确保进入重连竞速发起 autoPromote 握手。
+	old := &fakePath{name: "old-quic"}
+	r.promoteQUIC(old, 30*time.Millisecond)
+	_ = old.Close()
+
+	// 触发一次 racePath：启动 autoPromote=true 的 dialFlight 后由热 TCP 快速返回。
+	c, err := r.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	<-started
+
+	// 在旧 dialFlight 尚未完成时进入 QUIC_BROKEN，并推进时钟越过冷却期。
+	r.markQUICBroken()
+	advance(50 * time.Millisecond)
+
+	// 再次发起请求触发 maybeStartBackgroundProbe，复用同一个尚未结束的 dialFlight。
+	c2, err := r.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.Close()
+
+	// 放行握手（SRTT=200ms 远超 30ms 基线的恢复滞回阈值），必须被滞回拒收并关闭，绝不可绕过晋升。
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for !poorQUIC.Closed() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !poorQUIC.Closed() {
+		t.Fatal("不符合滞回条件的共享握手会话未被关闭")
+	}
+	if r.State() != StateQUICBroken {
+		t.Fatalf("旧 autoPromote 握手绕过了滞回校验，当前状态 %v", r.State())
+	}
+}
+
+type resettableFakePath struct {
+	fakePath
+	resets atomic.Int32
+}
+
+func (p *resettableFakePath) Reset() {
+	p.resets.Add(1)
+}
+
+// 回归测试：ResetNetwork 退役 TCP 连接池，且 udp 模式下网络变化监控可自动关闭旧 QUIC 会话。
+func TestRouterResetNetworkResetsTCPAndUDPMode(t *testing.T) {
+	tcp := &resettableFakePath{fakePath: fakePath{name: "tcp"}}
+	rAuto, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               tcp,
+		DisableNetMonitor: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rAuto.Close()
+	rAuto.ResetNetwork()
+	if got := tcp.resets.Load(); got != 1 {
+		t.Fatalf("ResetNetwork 未触发 TCP 通道池重置: got %d want 1", got)
+	}
+
+	var fp atomic.Value
+	fp.Store("en0:192.0.2.1")
+	q1 := &fakePath{name: "udp-q1"}
+	q2 := &fakePath{name: "udp-q2"}
+	var dials atomic.Int32
+	rUDP, err := NewRouter(RouterConfig{
+		Transport:        "udp",
+		NetCheckInterval: 10 * time.Millisecond,
+		NetFingerprint:   func() string { return fp.Load().(string) },
+		DialQUIC: func(context.Context) (PathSession, error) {
+			if dials.Add(1) == 1 {
+				return q1, nil
+			}
+			return q2, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rUDP.Close()
+
+	c1, err := rUDP.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.Close()
+
+	// 模拟网卡 IP 变更，udp 模式下也应由网络监控触发 ResetNetwork 关闭旧会话。
+	fp.Store("en0:198.51.100.2")
+	deadline := time.Now().Add(2 * time.Second)
+	for !q1.Closed() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !q1.Closed() {
+		t.Fatal("udp 模式下切网后旧 QUIC 会话未被关闭")
+	}
+
+	c2, err := rUDP.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.Close()
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("udp 模式切网后未重建 QUIC 会话: dials=%d want 2", got)
+	}
+}
+
+// 回归测试：远端目标拨号失败（ErrRemoteDial）不得误记为 QUIC 劣化，也不得重复经 TCP 拨号。
+func TestRouterRemoteDialErrorDoesNotDegradeOrFallback(t *testing.T) {
+	tcp := &fakePath{name: "tcp"}
+	q := &fakePath{name: "quic"}
+	remoteErr := protocol.ErrRemoteDial
+	q.dialErr.Store(&remoteErr)
+
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               tcp,
+		WindowSize:        4,
+		DegradeWindows:    2,
+		HealthInterval:    time.Hour,
+		DisableNetMonitor: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	r.promoteQUIC(q, 20*time.Millisecond)
+
+	for range 12 {
+		_, err := r.DialTCP(context.Background(), "dead.example:443")
+		if err == nil {
+			t.Fatal("预期返回远端拨号失败")
+		}
+	}
+	if r.State() != StateQUICActive {
+		t.Fatalf("远端目标不可达误触发 QUIC 降级，当前状态 %v", r.State())
+	}
+	if got := tcp.dialCount.Load(); got != 0 {
+		t.Fatalf("远端目标不可达不应回退重复经 TCP 拨号: tcp dials=%d", got)
+	}
+}
+
+// 回归测试：后台健康巡检发现已关闭 QUIC 会话时应与 acquireQUIC 一致切到 TCP_ACTIVE 而非直接标 BROKEN。
+func TestRouterHealthMonitorClosedQUICTransitionsToTCPActive(t *testing.T) {
+	q := &fakePath{name: "quic"}
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               &fakePath{name: "tcp"},
+		HealthInterval:    10 * time.Millisecond,
+		DisableNetMonitor: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	r.promoteQUIC(q, 20*time.Millisecond)
+	_ = q.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for r.State() != StateTCPActive && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if r.State() != StateTCPActive {
+		t.Fatalf("健康巡检检测到旧 QUIC 关闭后状态 = %v，期望 TCP_ACTIVE", r.State())
+	}
+}
+
+// 回归测试：后台探针完成时若已有并发上线的健康 QUIC 会话，不得覆盖并关闭现有会话。
+func TestRouterProbeDoesNotOverwriteHealthyQUIC(t *testing.T) {
+	gate := make(chan struct{})
+	probeSess := &fakePath{name: "probe-quic"}
+	winner := &fakePath{name: "winner-quic"}
+
+	r, err := NewRouter(RouterConfig{
+		Transport:         "auto",
+		TCP:               &fakePath{name: "tcp"},
+		HealthInterval:    time.Hour,
+		DisableNetMonitor: true,
+		DialQUIC: func(context.Context) (PathSession, error) {
+			<-gate
+			return probeSess, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// 冷启动触发后台探针
+	c, err := r.DialTCP(context.Background(), "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+
+	// 在后台探针尚未返回前，并发上线一个健康会话
+	r.promoteQUIC(winner, 15*time.Millisecond)
+	close(gate)
+
+	deadline := time.Now().Add(time.Second)
+	for !probeSess.Closed() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !probeSess.Closed() || winner.Closed() {
+		t.Fatalf("后台探针应关闭自身多余会话并保留健康会话: probeClosed=%v winnerClosed=%v", probeSess.Closed(), winner.Closed())
+	}
+}
+
+// 回归测试：QUIC 建流超时且全程 0 新确认时立即判定黑洞切回 TCP；期间有新确认的慢目标不误降级。
+func TestRouterQUICBlackholeVsSlowTargetTimeout(t *testing.T) {
+	t.Run("blackhole-zero-ack", func(t *testing.T) {
+		tcp := &fakePath{name: "tcp"}
+		q := &qualityPath{fakePath: fakePath{name: "blackhole-quic"}}
+		q.setStats(LinkStats{Acked: 50, Lost: 0, SRTT: 30 * time.Millisecond, MinRTT: 30 * time.Millisecond})
+		timeoutErr := context.DeadlineExceeded
+		q.dialErr.Store(&timeoutErr)
+
+		r, err := NewRouter(RouterConfig{
+			Transport:         "auto",
+			TCP:               tcp,
+			HealthInterval:    time.Hour,
+			DisableNetMonitor: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		r.promoteQUIC(q, 30*time.Millisecond)
+
+		c, err := r.DialTCP(context.Background(), "example.com:443")
+		if err != nil {
+			t.Fatalf("黑洞回退 TCP 失败: %v", err)
+		}
+		_ = c.Close()
+		if r.State() != StateQUICBroken {
+			t.Fatalf("0-ACK 超时黑洞应立即切入 QUIC_BROKEN，实际为 %v", r.State())
+		}
+	})
+
+	t.Run("slow-target-with-ack", func(t *testing.T) {
+		tcp := &fakePath{name: "tcp"}
+		q := &qualityPath{fakePath: fakePath{name: "healthy-quic"}}
+		q.setStats(LinkStats{Acked: 50, Lost: 0, SRTT: 30 * time.Millisecond, MinRTT: 30 * time.Millisecond})
+		q.onDial = func(context.Context, string) (net.Conn, error) {
+			// 服务端收到 TCPRequest 并回复了 QUIC ACK，只是目标站超时。
+			q.setStats(LinkStats{Acked: 51, Lost: 0, SRTT: 30 * time.Millisecond, MinRTT: 30 * time.Millisecond})
+			return nil, context.DeadlineExceeded
+		}
+
+		r, err := NewRouter(RouterConfig{
+			Transport:         "auto",
+			TCP:               tcp,
+			WindowSize:        16,
+			DegradeWindows:    3,
+			HealthInterval:    time.Hour,
+			DisableNetMonitor: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		r.promoteQUIC(q, 30*time.Millisecond)
+
+		c, err := r.DialTCP(context.Background(), "slow.example:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		if r.State() != StateQUICActive {
+			t.Fatalf("期间有新 QUIC ACK 的慢目标不应立刻硬降级 QUIC，实际为 %v", r.State())
+		}
+	})
 }

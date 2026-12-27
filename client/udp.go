@@ -14,6 +14,8 @@ import (
 
 	"github.com/things-go/go-socks5"
 	"github.com/things-go/go-socks5/statute"
+
+	"github.com/orgmio/mio/v2/protocol"
 )
 
 // Association 对应一条控制连接，可同时收发多个目标的数据报。
@@ -24,7 +26,7 @@ type Association interface {
 	Close() error
 }
 
-var ErrTooLarge = errors.New("datagram exceeds upstream limit")
+var ErrTooLarge = protocol.ErrDatagramTooLarge
 
 const (
 	maxPacket = 65504 + 3
@@ -60,8 +62,9 @@ func (s *socks) associate(ctx context.Context, w io.Writer, req *socks5.Request)
 
 	r := relay{socket: socket, up: up, ip: peer.AddrPort().Addr().Unmap()}
 	r.port.Store(uint32(req.DestAddr.Port))
-	r.timer = time.NewTimer(udpIdle)
-	defer r.timer.Stop()
+	r.lastActive.Store(time.Now().UnixNano())
+	timer := time.NewTimer(udpIdle)
+	defer timer.Stop()
 	done := make(chan error, 3)
 	go func() { done <- r.send() }()
 	go func() { done <- r.receive() }()
@@ -71,10 +74,18 @@ func (s *socks) associate(ctx context.Context, w io.Writer, req *socks5.Request)
 	}()
 
 	pending := 3
-	select {
-	case err = <-done:
-		pending--
-	case <-r.timer.C:
+	for idle := false; pending == 3 && !idle; {
+		select {
+		case err = <-done:
+			pending--
+		case <-timer.C:
+			rem := udpIdle - time.Since(time.Unix(0, r.lastActive.Load()))
+			if rem <= 0 {
+				idle = true
+			} else {
+				timer.Reset(rem)
+			}
+		}
 	}
 	closeErr := errors.Join(socket.Close(), up.Close(), ctrl.Close())
 	for range pending {
@@ -84,11 +95,11 @@ func (s *socks) associate(ctx context.Context, w io.Writer, req *socks5.Request)
 }
 
 type relay struct {
-	socket *net.UDPConn
-	up     Association
-	ip     netip.Addr
-	port   atomic.Uint32
-	timer  *time.Timer
+	socket     *net.UDPConn
+	up         Association
+	ip         netip.Addr
+	port       atomic.Uint32
+	lastActive atomic.Int64
 }
 
 func (r *relay) send() error {
@@ -122,12 +133,13 @@ func (r *relay) send() error {
 			r.port.Store(uint32(src.Port()))
 		}
 		if err := r.up.Send(addr, buf[len(header):n]); err != nil {
-			if errors.Is(err, ErrTooLarge) {
+			if errors.Is(err, ErrTooLarge) || errors.Is(err, protocol.ErrInvalidRequest) {
+				header = nil
 				continue
 			}
 			return relayError(err)
 		}
-		r.timer.Reset(udpIdle)
+		r.lastActive.Store(time.Now().UnixNano())
 	}
 }
 
@@ -161,7 +173,7 @@ func (r *relay) receive() error {
 		if _, err := r.socket.WriteToUDPAddrPort(data, netip.AddrPortFrom(r.ip, port)); err != nil {
 			return relayError(err)
 		}
-		r.timer.Reset(udpIdle)
+		r.lastActive.Store(time.Now().UnixNano())
 	}
 }
 

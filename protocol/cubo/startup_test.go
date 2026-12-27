@@ -191,7 +191,7 @@ func TestStartupBrakeExcessAndProbeGuard(t *testing.T) {
 	c := coreState{phase: phaseFastStart, rtt: base, step: 1}
 	a := ackIn{acked: 1, rtt: base, srtt: base, pace: 60000000, flight: rampFlight, mss: 1250}
 	for i := 0; i <= 8; i++ {
-		a.now = uint32(i) * 10000
+		a.now = uint64(i) * 10000
 		a.totalBytes = uint64(i) * 400000
 		c.decide(&a, 1000, false, false, 0, 800000, true, false)
 	}
@@ -243,7 +243,7 @@ func TestStartupFlightSteps(t *testing.T) {
 		a := ackIn{acked: 1, rtt: 160000, pace: 60000000, flight: tc.flight, lost: 1}
 		s.brake(&a, 160000, phaseFastStart, 0)
 		for i := 1; i <= 2; i++ {
-			a.now = uint32(i) * 40000
+			a.now = uint64(i) * 40000
 			a.totalBytes = uint64(i) * 1600000
 			s.brake(&a, 160000, phaseFastStart, 0)
 		}

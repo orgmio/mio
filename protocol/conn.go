@@ -37,7 +37,7 @@ func (c *Client) Dial(ctx context.Context, addr, dest string) (*Conn, error) {
 	if len(c.pub) != ed25519.PublicKeySize || dest == "" {
 		return nil, errors.New("missing MIO server key or TLS destination")
 	}
-	raw, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
+	raw, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -103,8 +103,11 @@ func (c *Client) handshake(ctx context.Context, tcp *net.TCPConn, dest string) (
 	return &Conn{socket: tcp, reader: wire.r, rx: keys.s2c, tx: keys.c2s}, nil
 }
 
+const maxPostHandshakeRecords = 16
+
 func readResponse(r *bufio.Reader, k trafficKey) ([]byte, error) {
-	// 站点的握手后记录可能先于切换响应到达。
+	// 站点的握手后记录可能先于切换响应到达，但限制跳过条数防止异常对端无限喂包。
+	skipped := 0
 	for {
 		record, err := peekRecord(r)
 		if err != nil {
@@ -118,6 +121,10 @@ func readResponse(r *bufio.Reader, k trafficKey) ([]byte, error) {
 			return nil, err
 		}
 		if openErr != nil {
+			skipped++
+			if skipped > maxPostHandshakeRecords {
+				return nil, errors.New("too many TLS records before MIO response")
+			}
 			continue
 		}
 		if err := checkMessage(msg, sigEnd); err != nil {

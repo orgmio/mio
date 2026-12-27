@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TD
-    App["本地代理入口 (SOCKS5 / HTTP / TUN)"] --> Router["选路器 (Chromium Happy Eyeballs)"]
+    App["本地代理入口 (SOCKS5)"] --> Router["选路器 (Chromium Happy Eyeballs)"]
     Router -->|"首连 / 兜底 / 降级"| TCPPool["TCP 通道池 (4 条并发 HTTP/2 长连接)"]
     Router -->|"后台探测就绪 / 升级"| QUICPath["QUIC 通道 (Hysteria 2 风格)"]
 

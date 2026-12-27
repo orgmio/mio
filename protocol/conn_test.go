@@ -158,3 +158,19 @@ func TestDial(t *testing.T) {
 		})
 	}
 }
+
+func TestReadResponseRejectsRecordFlood(t *testing.T) {
+	var raw bytes.Buffer
+	rec := append([]byte{0x17, 0x03, 0x03, 0x00, 0x20}, bytes.Repeat([]byte{0xaa}, 32)...)
+	for range maxPostHandshakeRecords + 2 {
+		raw.Write(rec)
+	}
+	var salt [64]byte
+	pub := make([]byte, 32)
+	k, err := boot(pub, salt)
+	requireOK(t, err)
+	_, err = readResponse(bufio.NewReaderSize(&raw, 32<<10), k)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("too many")) {
+		t.Fatalf("期望拒绝超限握手后记录，实际为 %v", err)
+	}
+}

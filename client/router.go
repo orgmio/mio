@@ -3,8 +3,10 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -34,27 +36,6 @@ func (s RouteState) String() string {
 	default:
 		return "UNKNOWN"
 	}
-}
-
-// LinkStats 表示底层通道的真实丢包与 RTT 统计快照。
-type LinkStats struct {
-	Acked  uint64
-	Lost   uint64
-	SRTT   time.Duration
-	MinRTT time.Duration
-}
-
-// QualityProvider 由支持实时链路质量采样的 PathSession 实现（如 QUICSession + cubo）。
-type QualityProvider interface {
-	LinkStats() LinkStats
-}
-
-// PathSession 抽象单条底层代理传输通道（TCP 连接池或 QUIC 会话）。
-type PathSession interface {
-	DialTCP(ctx context.Context, addr string) (net.Conn, error)
-	OpenUDP(ctx context.Context) (Association, error)
-	Closed() bool
-	Close() error
 }
 
 // RouterConfig 配置双路径选路器参数，未设置的超时/阈值使用 Chromium Happy Eyeballs 建议默认值。
@@ -87,14 +68,6 @@ type RouterConfig struct {
 	NetFingerprint    func() string // 可选注入，默认读取系统活跃网卡与 IP
 	DisableNetMonitor bool          // 设为 true 时关闭后台网络变化监控
 	Now               func() time.Time
-}
-
-type quicFlight struct {
-	done  chan struct{}
-	epoch uint64
-	sess  PathSession
-	rtt   time.Duration
-	err   error
 }
 
 // Router 实现对齐 Chromium Happy Eyeballs 的 TCP/QUIC 双路径选路器，满足 Upstream 接口。
@@ -226,16 +199,16 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	if cfg.Transport == "auto" {
 		r.bgWG.Go(r.runHealthMonitor)
-		if !cfg.DisableNetMonitor {
-			snap := cfg.NetFingerprint
-			if snap == nil {
-				snap = networkFingerprint
-			}
-			initFP := snap()
-			r.bgWG.Go(func() {
-				runNetworkMonitor(r.ctx.Done(), cfg.NetCheckInterval, initFP, snap, cfg.Now, r.ResetNetwork)
-			})
+	}
+	if !cfg.DisableNetMonitor {
+		snap := cfg.NetFingerprint
+		if snap == nil {
+			snap = networkFingerprint
 		}
+		initFP := snap()
+		r.bgWG.Go(func() {
+			runNetworkMonitor(r.ctx.Done(), cfg.NetCheckInterval, initFP, snap, cfg.Now, r.ResetNetwork)
+		})
 	}
 
 	return r, nil
@@ -282,121 +255,8 @@ func (r *Router) ResetNetwork() {
 	if oldQUIC != nil {
 		go oldQUIC.Close()
 	}
-}
-
-func (r *Router) degradeRTTThreshold(base time.Duration) time.Duration {
-	if base <= 0 {
-		return 0
-	}
-	return max(time.Duration(float64(base)*r.cfg.DegradeRTTMult), base+50*time.Millisecond)
-}
-
-func (r *Router) recoverRTTThreshold(base time.Duration) time.Duration {
-	if base <= 0 {
-		return 0
-	}
-	return max(time.Duration(float64(base)*r.cfg.RecoverRTTMult), base+15*time.Millisecond)
-}
-
-// ReportQUICQuality 上报滑动窗口内的 QUIC 链路质量（用于软干扰检测与滞回防抖）。
-func (r *Router) ReportQUICQuality(lossRate float64, rtt time.Duration) {
-	r.reportQuality(nil, lossRate, rtt)
-}
-
-func (r *Router) reportQuality(q PathSession, lossRate float64, rtt time.Duration) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cfg.Transport != "auto" || r.state != StateQUICActive || (q != nil && q != r.quic) {
-		return
-	}
-	if rtt > 0 && (r.baselineRTT == 0 || rtt < r.baselineRTT) {
-		r.baselineRTT = rtt
-	}
-	degraded := lossRate >= r.cfg.DegradeLoss
-	if !degraded && r.baselineRTT > 0 && rtt >= r.degradeRTTThreshold(r.baselineRTT) {
-		degraded = true
-	}
-	if degraded {
-		r.badWindows++
-		if r.badWindows >= r.cfg.DegradeWindows {
-			if q := r.use; q != nil && q.PathSession == r.quic && q.refs > 0 {
-				if r.draining == nil {
-					r.draining = make(map[*quicUse]struct{})
-				}
-				r.draining[q] = struct{}{}
-				r.quic = nil
-			}
-			cooldown := r.markQUICBrokenLocked()
-			slog.Warn("QUIC soft-downgraded to TCP", "loss", lossRate, "rtt", rtt, "baseline_rtt", r.baselineRTT, "cooldown", cooldown)
-		}
-		return
-	}
-	// 滞回区间内（RecoverLoss < lossRate < DegradeLoss 或 RTT 介于恢复与降级阈值间）保持计数不重置，防止边界抖动。
-	rttHealthy := r.baselineRTT == 0 || rtt == 0 || rtt <= r.recoverRTTThreshold(r.baselineRTT)
-	if lossRate <= r.cfg.RecoverLoss && rttHealthy {
-		r.badWindows = 0
-	}
-}
-
-func (r *Router) runHealthMonitor() {
-	ticker := time.NewTicker(r.cfg.HealthInterval)
-	defer ticker.Stop()
-
-	var tracked PathSession
-	var prev LinkStats
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-ticker.C:
-			r.mu.Lock()
-			q := r.quic
-			active := r.state == StateQUICActive && q != nil
-			r.mu.Unlock()
-			if !active {
-				tracked = nil
-				continue
-			}
-			if q.Closed() {
-				r.handleQUICHardFailure(q)
-				tracked = nil
-				continue
-			}
-			qp, ok := q.(QualityProvider)
-			if !ok {
-				continue
-			}
-			st := qp.LinkStats()
-			r.sampleLink(q, st, prev, q != tracked)
-			tracked, prev = q, st
-		}
-	}
-}
-
-func (r *Router) sampleLink(q PathSession, st, prev LinkStats, first bool) {
-	r.mu.Lock()
-	if r.closed || r.state != StateQUICActive || q != r.quic {
-		r.mu.Unlock()
-		return
-	}
-	if st.MinRTT > 0 && (r.baselineRTT == 0 || st.MinRTT < r.baselineRTT) {
-		r.baselineRTT = st.MinRTT
-	}
-	base := r.baselineRTT
-	r.mu.Unlock()
-
-	if first || st.Acked < prev.Acked || st.Lost < prev.Lost {
-		return
-	}
-	acked, lost := st.Acked-prev.Acked, st.Lost-prev.Lost
-	// 只有新确认才提供新的 RTT 样本，不能用同一次尖峰重复触发降级。
-	if acked == 0 {
-		st.SRTT = 0
-	}
-	if total := acked + lost; total >= r.cfg.MinQualitySamples && total > 0 {
-		r.reportQuality(q, float64(lost)/float64(total), st.SRTT)
-	} else if base > 0 && st.SRTT >= r.degradeRTTThreshold(base) {
-		r.reportQuality(q, 0, st.SRTT)
+	if rt, ok := r.tcp.(pathResetter); ok {
+		rt.Reset()
 	}
 }
 
@@ -452,24 +312,34 @@ func (r *Router) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 
 	// auto 模式（Chromium Happy Eyeballs）
 	if q := r.acquireQUIC(nil); q != nil {
+		var ackedBefore uint64
+		qp, hasQP := q.PathSession.(QualityProvider)
+		if hasQP {
+			ackedBefore = qp.LinkStats().Acked
+		}
 		start := r.cfg.Now()
 		conn, err := q.DialTCP(ctx, addr)
 		if err == nil {
 			// 支持 QualityProvider 的 QUIC 会话由后台健康监测用真实 SRTT 评估链路延迟，
 			// 避免把服务端拨号远端目标站点的耗时误算为 QUIC 链路劣化。
 			var streamRTT time.Duration
-			if _, ok := q.PathSession.(QualityProvider); !ok {
+			if !hasQP {
 				streamRTT = r.cfg.Now().Sub(start)
 			}
 			r.recordStreamSample(q.PathSession, false, streamRTT)
 			return conn, nil
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, protocol.ErrRemoteDial) {
 			return nil, err
 		}
-		r.recordStreamSample(q.PathSession, true, 0)
-		if q.Closed() {
+		// QUIC 流握手超时且全程 0 新确认时，可区分 UDP 黑洞（立刻硬降级）与慢目标（有 ACK，不误杀 QUIC）。
+		blackhole := hasQP &&
+			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)) &&
+			qp.LinkStats().Acked == ackedBefore
+		if q.Closed() || blackhole {
 			r.handleQUICHardFailure(q.PathSession)
+		} else {
+			r.recordStreamSample(q.PathSession, true, 0)
 		}
 		return r.tcp.DialTCP(ctx, addr)
 	}
@@ -522,274 +392,24 @@ func (r *Router) OpenUDP(ctx context.Context) (Association, error) {
 	return r.tcp.OpenUDP(ctx)
 }
 
-// startOrJoinQUICDial 对并发 QUIC 建连/重连去重，确保同一时刻最多只发起一次底层 QUIC 握手。
-func (r *Router) startOrJoinQUICDial(autoPromote bool) (*quicFlight, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cfg.Transport == "auto" && r.state == StateQUICBroken {
-		return nil, net.ErrClosed
-	}
-	return r.startDialLocked(autoPromote)
-}
-
-func (r *Router) startDialLocked(autoPromote bool) (*quicFlight, error) {
-	if r.closed {
-		return nil, net.ErrClosed
-	}
-	if r.quic != nil && !r.quic.Closed() {
-		done := make(chan struct{})
-		close(done)
-		f := &quicFlight{done: done, epoch: r.netEpoch, sess: r.quic, rtt: r.lastHandshakeRTT}
-		return f, nil
-	}
-	if r.dialFlight != nil {
-		return r.dialFlight, nil
-	}
-	f := &quicFlight{done: make(chan struct{}), epoch: r.netEpoch}
-	r.dialFlight = f
-
-	go func() {
-		dialCtx, cancel := context.WithTimeout(r.ctx, r.cfg.ProbeTimeout)
-		defer cancel()
-
-		start := r.cfg.Now()
-		q, err := r.cfg.DialQUIC(dialCtx)
-		rtt := r.cfg.Now().Sub(start)
-
-		var staleToClose PathSession
-		r.mu.Lock()
-		if r.dialFlight == f {
-			r.dialFlight = nil
-		}
-		if err != nil {
-			f.err = err
-		} else if r.closed || f.epoch != r.netEpoch || (autoPromote && r.cfg.Transport == "auto" && r.state == StateQUICBroken && r.cfg.Now().Before(r.brokenUntil)) {
-			staleToClose = q
-			f.err = net.ErrClosed
-		} else {
-			f.sess = q
-			f.rtt = rtt
-			if autoPromote {
-				if r.quic != nil && r.quic != q && !r.quic.Closed() {
-					staleToClose = q
-					f.sess = r.quic
-				} else {
-					old := r.quic
-					r.quic = q
-					r.state = StateQUICActive
-					r.knownQUIC = true
-					r.brokenCount = 0
-					r.brokenUntil = time.Time{}
-					r.badWindows = 0
-					r.lastHandshakeRTT = rtt
-					if rtt > 0 && (r.baselineRTT == 0 || rtt < r.baselineRTT) {
-						r.baselineRTT = rtt
-					}
-					if old != nil && old != q {
-						staleToClose = old
-					}
-					slog.Info("QUIC path active", "rtt", rtt)
-				}
-			}
-		}
-		r.mu.Unlock()
-		close(f.done)
-
-		if staleToClose != nil {
-			_ = staleToClose.Close()
-		}
-	}()
-
-	return f, nil
-}
-
-func (r *Router) ensureQUICDirect(ctx context.Context) (PathSession, error) {
-	f, err := r.startOrJoinQUICDial(true)
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case <-f.done:
-		if f.err != nil {
-			return nil, f.err
-		}
-		return f.sess, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (r *Router) acquireQUIC(want PathSession) *quicUse {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.state != StateQUICActive || r.quic == nil || (want != nil && want != r.quic) {
-		return nil
-	}
-	if r.quic.Closed() {
-		r.quic = nil
-		r.state = StateTCPActive
-		return nil
-	}
-	if r.use == nil || r.use.PathSession != r.quic {
-		r.use = &quicUse{PathSession: r.quic, router: r}
-	}
-	r.use.refs++
-	return r.use
-}
-
-func (r *Router) shouldDelayRace() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	// 处于 QUIC_BROKEN 时一律走带滞回校验的后台探针恢复，不绕过滞回直接竞速晋升。
-	if r.closed || !r.knownQUIC || r.quic != nil || r.state == StateQUICBroken {
-		return false
-	}
-	return true
-}
-
-func (r *Router) raceDelay() time.Duration {
-	r.mu.Lock()
-	rtt := r.lastHandshakeRTT
-	maxDelay := r.cfg.MaxRaceDelay
-	r.mu.Unlock()
-	if rtt <= 0 {
-		return min(maxDelay, 150*time.Millisecond)
-	}
-	delay := time.Duration(float64(rtt) * 1.5)
-	if delay > maxDelay {
-		return maxDelay
-	}
-	if delay < time.Millisecond {
-		return time.Millisecond
-	}
-	return delay
-}
-
-func (r *Router) maybeStartBackgroundProbe() {
-	r.mu.Lock()
-	if r.closed || r.probing || r.cfg.Transport != "auto" {
-		r.mu.Unlock()
-		return
-	}
-	if r.state == StateInit {
-		r.state = StateTCPActive
-	}
-	if r.state == StateQUICBroken && r.cfg.Now().Before(r.brokenUntil) {
-		r.mu.Unlock()
-		return
-	}
-	if r.quic != nil && !r.quic.Closed() {
-		r.mu.Unlock()
-		return
-	}
-	r.probing = true
-	wasBroken := r.state == StateQUICBroken
-	baseRTT := r.baselineRTT
-	f, err := r.startDialLocked(false)
-	r.mu.Unlock()
-	if err != nil {
-		return
-	}
-
-	go func() {
-		<-f.done
-
-		if f.err != nil || f.sess == nil {
-			r.mu.Lock()
-			if f.epoch == r.netEpoch {
-				r.probing = false
-			}
-			var cooldown time.Duration
-			if !r.closed && f.epoch == r.netEpoch {
-				cooldown = r.markQUICBrokenLocked()
-			}
-			r.mu.Unlock()
-			if cooldown > 0 {
-				slog.Warn("QUIC background probe failed", "err", f.err, "cooldown", cooldown)
-			}
-			return
-		}
-
-		// 恢复滞回校验：仅样本量充足时才按丢包率拒收，避免握手期少量包偶发丢包导致反复延长退避。
-		if wasBroken {
-			reject := false
-			hasSRTT := false
-			if qp, ok := f.sess.(QualityProvider); ok {
-				st := qp.LinkStats()
-				if total := st.Acked + st.Lost; total >= r.cfg.MinQualitySamples {
-					if float64(st.Lost)/float64(total) > r.cfg.RecoverLoss {
-						reject = true
-					}
-				}
-				if st.SRTT > 0 {
-					hasSRTT = true
-					if baseRTT > 0 && st.SRTT > r.recoverRTTThreshold(baseRTT) {
-						reject = true
-					}
-				}
-			}
-			// 仅在会话未提供真实 1-RTT SRTT 时回退用建连耗时 f.rtt 比较，
-			// 避免真实 DialQUIC（握手 + /auth 至少 2 RTT）永远大于 1.5*MinRTT 导致无法恢复。
-			if !reject && !hasSRTT && baseRTT > 0 && f.rtt > r.recoverRTTThreshold(baseRTT) {
-				reject = true
-			}
-			if reject {
-				_ = f.sess.Close()
-				r.mu.Lock()
-				if f.epoch == r.netEpoch {
-					r.probing = false
-				}
-				var cooldown time.Duration
-				if !r.closed && f.epoch == r.netEpoch {
-					cooldown = r.markQUICBrokenLocked()
-				}
-				r.mu.Unlock()
-				if cooldown > 0 {
-					slog.Warn("QUIC recovery probe rejected by hysteresis", "rtt", f.rtt, "cooldown", cooldown)
-				}
-				return
-			}
-		}
-
-		r.mu.Lock()
-		if f.epoch == r.netEpoch {
-			r.probing = false
-		}
-
-		if r.closed || f.epoch != r.netEpoch {
-			r.mu.Unlock()
-			_ = f.sess.Close()
-			return
-		}
-		// 先建后切、只切新流：不关闭 r.tcp，让在途 TCP 流继续自然完成。
-		old := r.quic
-		r.quic = f.sess
-		r.state = StateQUICActive
-		r.knownQUIC = true
-		r.brokenCount = 0
-		r.brokenUntil = time.Time{}
-		r.badWindows = 0
-		r.lastHandshakeRTT = f.rtt
-		if f.rtt > 0 && (r.baselineRTT == 0 || f.rtt < r.baselineRTT) {
-			r.baselineRTT = f.rtt
-		}
-		r.mu.Unlock()
-		slog.Info("QUIC upgraded from background probe", "rtt", f.rtt)
-
-		if old != nil && old != f.sess {
-			_ = old.Close()
-		}
-	}()
-}
-
-func (r *Router) promoteQUIC(q PathSession, rtt time.Duration) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		_ = q.Close()
-		return
-	}
+func (r *Router) activateQUICLocked(q PathSession, rtt time.Duration) PathSession {
 	old := r.quic
+	var toClose PathSession
+	if old != nil && old != q {
+		if u := r.use; u != nil && u.PathSession == old {
+			r.use = nil
+			if u.refs > 0 && !old.Closed() {
+				if r.draining == nil {
+					r.draining = make(map[*quicUse]struct{})
+				}
+				r.draining[u] = struct{}{}
+			} else {
+				toClose = old
+			}
+		} else {
+			toClose = old
+		}
+	}
 	r.quic = q
 	r.state = StateQUICActive
 	r.knownQUIC = true
@@ -800,9 +420,21 @@ func (r *Router) promoteQUIC(q PathSession, rtt time.Duration) {
 	if rtt > 0 && (r.baselineRTT == 0 || rtt < r.baselineRTT) {
 		r.baselineRTT = rtt
 	}
-	r.mu.Unlock()
-	if old != nil && old != q {
-		_ = old.Close()
+	return toClose
+}
+
+func (r *Router) clearClosedQUIC(q PathSession) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.quic != q || !q.Closed() {
+		return
+	}
+	if r.use != nil && r.use.PathSession == q {
+		r.use = nil
+	}
+	r.quic = nil
+	if r.state == StateQUICActive {
+		r.state = StateTCPActive
 	}
 }
 
@@ -814,7 +446,7 @@ func (r *Router) handleQUICHardFailure(failed PathSession) {
 	}
 	r.mu.Unlock()
 	if cooldown > 0 {
-		slog.Warn("QUIC hard failure, falling back to TCP", "cooldown", cooldown)
+		slog.Warn(fmt.Sprintf("router: QUIC hard failure, falling back to TCP (cooldown %v)", cooldown))
 	}
 }
 
@@ -829,8 +461,14 @@ func (r *Router) markQUICBrokenLocked() time.Duration {
 	r.use = nil
 	r.quic = nil
 	r.state = StateQUICBroken
-	shift := min(r.brokenCount, 10)
-	cooldown := r.cfg.BaseBackoff << shift
+	cooldown := r.cfg.BaseBackoff
+	for range min(r.brokenCount, 10) {
+		if cooldown >= r.cfg.MaxBackoff/2 {
+			cooldown = r.cfg.MaxBackoff
+			break
+		}
+		cooldown *= 2
+	}
 	if cooldown > r.cfg.MaxBackoff {
 		cooldown = r.cfg.MaxBackoff
 	}
@@ -846,74 +484,3 @@ func (r *Router) markQUICBrokenLocked() time.Duration {
 	}
 	return cooldown
 }
-
-func (r *Router) recordStreamSample(q PathSession, failed bool, rtt time.Duration) {
-	r.mu.Lock()
-	if r.state != StateQUICActive || q != r.quic {
-		r.mu.Unlock()
-		return
-	}
-	r.winTotal++
-	if failed {
-		r.winFailed++
-	} else if rtt > 0 {
-		r.winRTTSum += rtt
-		r.winRTTCount++
-	}
-	if r.winTotal < r.cfg.WindowSize {
-		r.mu.Unlock()
-		return
-	}
-	lossRate := float64(r.winFailed) / float64(r.winTotal)
-	var avgRTT time.Duration
-	if r.winRTTCount > 0 {
-		avgRTT = r.winRTTSum / time.Duration(r.winRTTCount)
-	}
-	r.winTotal = 0
-	r.winFailed = 0
-	r.winRTTSum = 0
-	r.winRTTCount = 0
-	r.mu.Unlock()
-
-	r.reportQuality(q, lossRate, avgRTT)
-}
-
-type h2PathAdapter struct {
-	pool *protocol.H2Pool
-}
-
-func (a *h2PathAdapter) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
-	return a.pool.DialTCP(ctx, addr)
-}
-
-func (a *h2PathAdapter) OpenUDP(ctx context.Context) (Association, error) {
-	return a.pool.OpenUDP(ctx)
-}
-
-func (a *h2PathAdapter) Closed() bool { return false }
-func (a *h2PathAdapter) Close() error { return a.pool.Close() }
-
-type quicPathAdapter struct {
-	sess *protocol.QUICSession
-}
-
-func (a *quicPathAdapter) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
-	return a.sess.DialTCP(ctx, addr)
-}
-
-func (a *quicPathAdapter) OpenUDP(ctx context.Context) (Association, error) {
-	return a.sess.OpenUDP(ctx)
-}
-
-func (a *quicPathAdapter) LinkStats() LinkStats {
-	st := a.sess.Stats()
-	return LinkStats{
-		Acked:  st.Acked,
-		Lost:   st.Lost,
-		SRTT:   st.SRTT,
-		MinRTT: st.MinRTT,
-	}
-}
-
-func (a *quicPathAdapter) Closed() bool { return a.sess.Closed() }
-func (a *quicPathAdapter) Close() error { return a.sess.Close() }

@@ -5,9 +5,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/base64"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"os"
@@ -16,42 +16,66 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/apernet/quic-go"
-
-	"github.com/orgmio/mio/v2/protocol"
 )
 
 func TestLogHandlerFormatting(t *testing.T) {
 	var console bytes.Buffer
-	h := newLogHandler(&console, slog.LevelInfo, false, false)
+	h := newLogHandler(&console, slog.LevelInfo, false, false, false)
 	logger := slog.New(h)
 	logger.Debug("hidden")
-	logger.Info("hello\nworld", "k", "v\r1")
+	logger.Info("inbound/tcp: hello\nworld", "k", "v\r1")
 	out := console.String()
 	if strings.Contains(out, "hidden") {
 		t.Fatalf("debug message leaked: %q", out)
 	}
-	if !strings.HasPrefix(out, "INFO[") || !strings.Contains(out, `hello\nworld k=v\r1`) {
+	if !strings.HasPrefix(out, "INFO[") || !strings.Contains(out, `inbound/tcp: hello\nworld k=v\r1`) {
 		t.Fatalf("unexpected console log format: %q", out)
 	}
 
+	var colored bytes.Buffer
+	ch := newLogHandler(&colored, slog.LevelDebug, false, false, true)
+	clog := slog.New(ch)
+	clog.Debug("d")
+	clog.Info("i")
+	clog.Warn("w")
+	clog.Error("e")
+	cOut := colored.String()
+	for _, want := range []string{"\x1b[37mDEBUG\x1b[0m[", "\x1b[36mINFO\x1b[0m[", "\x1b[33mWARN\x1b[0m[", "\x1b[31mERROR\x1b[0m["} {
+		if !strings.Contains(cOut, want) {
+			t.Fatalf("missing ANSI level color %q in %q", want, cOut)
+		}
+	}
+
 	var fileBuf bytes.Buffer
-	fh := newLogHandler(&fileBuf, slog.LevelWarn, false, true)
+	fh := newLogHandler(&fileBuf, slog.LevelWarn, false, true, false)
 	slog.New(fh).Warn("disk")
 	if got := fileBuf.String(); got != "WARN disk\n" {
 		t.Fatalf("file log without timestamp = %q, want %q", got, "WARN disk\n")
 	}
 
 	var tsBuf bytes.Buffer
-	th := newLogHandler(&tsBuf, slog.LevelInfo, true, true)
+	th := newLogHandler(&tsBuf, slog.LevelInfo, true, true, false)
 	slog.New(th).Info("stamped")
 	if !strings.Contains(tsBuf.String(), " INFO stamped\n") {
 		t.Fatalf("timestamped log = %q", tsBuf.String())
 	}
 
+	var bridgeBuf bytes.Buffer
+	closeConsole, err := setupLog(logConfig{Enable: true, Level: "warn", Timestamp: false}, &bridgeBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slog.Info("filtered-info")
+	log.Print("stdlog-warning")
+	if err := closeConsole(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(bridgeBuf.String(), "filtered-info") || !strings.Contains(bridgeBuf.String(), "WARN[") || !strings.Contains(bridgeBuf.String(), "stdlog-warning") {
+		t.Fatalf("unexpected bridged console log: %q", bridgeBuf.String())
+	}
+
 	logPath := filepath.Join(t.TempDir(), "mio.log")
-	closeFn, err := setupLog(logConfig{Enable: true, Level: "info", Output: logPath, Timestamp: true})
+	closeFn, err := setupLog(logConfig{Enable: true, Level: "info", Output: logPath, Timestamp: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,8 +260,3 @@ func TestRunAutoDegradesWhenUDPUnavailable(t *testing.T) {
 		t.Fatalf("runConfig error: %v", err)
 	}
 }
-
-// 保持 listenQUICAddr 与测试导入一致。
-var _ = (*tls.Config)(nil)
-var _ = (*quic.Listener)(nil)
-var _ = protocol.DefaultQUICConfig

@@ -3,11 +3,15 @@ package protocol
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strconv"
 )
+
+// ErrDatagramTooLarge 表示单个 UDP 数据报超出传输层单包或分片上限，应丢弃该包而不终止会话。
+var ErrDatagramTooLarge = errors.New("datagram exceeds limit")
 
 const (
 	atypIPv4   byte = 0x01
@@ -20,15 +24,15 @@ const (
 // EncodeUDPFrame 将目标地址与负载按 v4 HTTP/2 UDP 分包格式写入 dst，返回写入字节数。
 func EncodeUDPFrame(dst []byte, addr string, payload []byte) (int, error) {
 	if len(payload) > maxUDPPayload {
-		return 0, errors.New("UDP payload too large")
+		return 0, fmt.Errorf("%w: UDP payload too large", ErrDatagramTooLarge)
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil || port == 0 {
-		return 0, errors.New("invalid UDP target port")
+		return 0, fmt.Errorf("%w: invalid UDP target port", ErrInvalidRequest)
 	}
 	var headLen int
 	if ip, err := netip.ParseAddr(host); err == nil {
@@ -52,7 +56,7 @@ func EncodeUDPFrame(dst []byte, addr string, payload []byte) (int, error) {
 		}
 	} else {
 		if len(host) == 0 || len(host) > 255 {
-			return 0, errors.New("invalid UDP target domain")
+			return 0, fmt.Errorf("%w: invalid UDP target domain", ErrInvalidRequest)
 		}
 		headLen = 1 + 1 + len(host) + 2 + 2
 		if len(dst) < headLen+len(payload) {
@@ -70,8 +74,11 @@ func EncodeUDPFrame(dst []byte, addr string, payload []byte) (int, error) {
 
 // EncodeUDPAddrPortFrame 将已知 IP:Port 与负载编码为 UDP 帧，避免热路径重复字符串解析。
 func EncodeUDPAddrPortFrame(dst []byte, ap netip.AddrPort, payload []byte) (int, error) {
-	if !ap.IsValid() || ap.Port() == 0 || len(payload) > maxUDPPayload {
-		return 0, errors.New("invalid UDP source address or payload")
+	if !ap.IsValid() || ap.Port() == 0 {
+		return 0, errors.New("invalid UDP source address")
+	}
+	if len(payload) > maxUDPPayload {
+		return 0, fmt.Errorf("%w: UDP payload too large", ErrDatagramTooLarge)
 	}
 	ip := ap.Addr().Unmap()
 	var headLen int

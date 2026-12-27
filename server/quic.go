@@ -5,12 +5,12 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,14 +25,7 @@ import (
 	"github.com/orgmio/mio/v2/protocol/cubo"
 )
 
-const (
-	quicUDPIdle        = 60 * time.Second
-	quicMaxDatagram    = 1200
-	quicMaxUDPSessions = 1024
-	quicDNSTimeout     = 3 * time.Second
-	quicDNSCacheTTL    = 30 * time.Second
-	quicMaxDNSWorkers  = 32
-)
+const quicStreamHandshakeTimeout = 10 * time.Second
 
 var quicCopyPool = sync.Pool{
 	New: func() any {
@@ -80,7 +73,8 @@ func ServeQUIC(ctx context.Context, ln *quic.Listener, dest, destAddr, privateKe
 	if dialer == nil {
 		dialer = defaultQUICDialer{}
 	}
-	fallback := newFallbackProxy(dest, destAddr)
+	fallback, fallbackTr := newFallbackProxy(dest, destAddr)
+	defer fallbackTr.CloseIdleConnections()
 
 	var wg sync.WaitGroup
 	for {
@@ -113,24 +107,33 @@ func (defaultQUICDialer) ListenUDP(context.Context) (*net.UDPConn, error) {
 	return net.ListenUDP("udp", nil)
 }
 
-func newFallbackProxy(dest, destAddr string) http.Handler {
+func newFallbackProxy(dest, destAddr string) (http.Handler, *http.Transport) {
 	target := &url.URL{Scheme: "https", Host: destAddr}
+	tr := &http.Transport{
+		DialContext:     (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSClientConfig: &tls.Config{ServerName: dest},
+	}
+	fallbackHost := dest
+	if ip := net.ParseIP(fallbackHost); ip != nil && ip.To4() == nil {
+		fallbackHost = "[" + fallbackHost + "]"
+	}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			if dest != "" {
-				pr.Out.Host = dest
+			if fallbackHost != "" {
+				pr.Out.Host = fallbackHost
 			}
+			pr.Out.Header.Del(protocol.HeaderAuth)
+			pr.Out.Header.Del(protocol.HeaderAuthNonce)
+			pr.Out.Header.Del(protocol.HeaderCCRX)
+			pr.Out.Header.Del(protocol.HeaderPadding)
 		},
-		Transport: &http.Transport{
-			DialContext:     (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-			TLSClientConfig: &tls.Config{ServerName: dest},
-		},
+		Transport: tr,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
-	return proxy
+	return proxy, tr
 }
 
 func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken, privateKey string, certHash []byte, fallback http.Handler, dialer protocol.ProxyDialer) {
@@ -197,11 +200,11 @@ func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken, privat
 	defer stop()
 
 	if err := h3.ServeQUICConn(conn); err != nil && ctx.Err() == nil && conn.Context().Err() == nil {
-		log.Printf("QUIC %s: %s", conn.RemoteAddr(), failure(err))
+		slog.Warn(fmt.Sprintf("inbound/quic: %s: %s", conn.RemoteAddr(), failure(err)))
 	}
 	// 数据报接收阻塞在连接上下文上，先关闭连接再等待读取协程退出。
 	if err := conn.CloseWithError(protocol.QUICCloseErrOK, ""); err != nil {
-		log.Printf("QUIC close: %s", failure(err))
+		slog.Warn(fmt.Sprintf("inbound/quic: close: %s", failure(err)))
 	}
 	udpWG.Wait()
 }
@@ -222,6 +225,8 @@ func isQUICAuthRequest(r *http.Request, dest, authToken string) bool {
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
 	return strings.EqualFold(host, dest)
 }
@@ -230,25 +235,38 @@ func handleQUICTCPStream(ctx context.Context, str *quic.Stream, dialer protocol.
 	defer str.Close()
 	defer str.CancelRead(0)
 
+	if err := str.SetReadDeadline(time.Now().Add(quicStreamHandshakeTimeout)); err != nil {
+		return
+	}
 	addr, err := protocol.ReadTCPRequest(str)
 	if err != nil {
 		return
 	}
+	if err := str.SetReadDeadline(time.Time{}); err != nil {
+		return
+	}
 	target, err := dialer.DialTCP(str.Context(), addr)
 	if err != nil {
+		_ = str.SetWriteDeadline(time.Now().Add(quicStreamHandshakeTimeout))
 		_ = protocol.WriteTCPResponse(str, false, "dial failed")
 		return
 	}
 	closeTarget := sync.OnceFunc(func() {
 		if err := target.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			log.Printf("QUIC TCP close: %s", failure(err))
+			slog.Warn(fmt.Sprintf("inbound/quic: tcp close: %s", failure(err)))
 		}
 	})
 	defer closeTarget()
 	stopConn := context.AfterFunc(ctx, closeTarget)
 	defer stopConn()
 
+	if err := str.SetWriteDeadline(time.Now().Add(quicStreamHandshakeTimeout)); err != nil {
+		return
+	}
 	if err := protocol.WriteTCPResponse(str, true, ""); err != nil {
+		return
+	}
+	if err := str.SetWriteDeadline(time.Time{}); err != nil {
 		return
 	}
 
@@ -286,174 +304,4 @@ func handleQUICTCPStream(ctx context.Context, str *quic.Stream, dialer protocol.
 		abort()
 	}
 	<-done
-}
-
-type quicUDPSession struct {
-	id         uint32
-	socket     *net.UDPConn
-	lastActive atomic.Int64
-	once       sync.Once
-}
-
-func (u *quicUDPSession) close() {
-	u.once.Do(func() { _ = u.socket.Close() })
-}
-
-type quicDNSEntry struct {
-	ip      netip.Addr
-	expires time.Time
-}
-
-func serveQUICDatagrams(ctx context.Context, conn *quic.Conn, dialer protocol.ProxyDialer) {
-	connCtx := conn.Context()
-	defragger := protocol.NewDefragger()
-	var packetID atomic.Uint32
-
-	var mu sync.Mutex
-	sessions := make(map[uint32]*quicUDPSession)
-	var dnsMu sync.Mutex
-	dnsCache := make(map[string]quicDNSEntry)
-	dnsSem := make(chan struct{}, quicMaxDNSWorkers)
-	var wg sync.WaitGroup
-
-	defer func() {
-		mu.Lock()
-		for id, s := range sessions {
-			delete(sessions, id)
-			s.close()
-		}
-		mu.Unlock()
-		wg.Wait()
-	}()
-
-	dispatch := func(sessionID uint32, ap netip.AddrPort, payload []byte) {
-		mu.Lock()
-		sess := sessions[sessionID]
-		if sess == nil {
-			if len(sessions) >= quicMaxUDPSessions {
-				mu.Unlock()
-				return
-			}
-			sock, err := dialer.ListenUDP(ctx)
-			if err != nil {
-				mu.Unlock()
-				return
-			}
-			sess = &quicUDPSession{id: sessionID, socket: sock}
-			sess.lastActive.Store(time.Now().UnixNano())
-			sessions[sessionID] = sess
-			wg.Go(func() {
-				defer func() {
-					mu.Lock()
-					if sessions[sess.id] == sess {
-						delete(sessions, sess.id)
-					}
-					mu.Unlock()
-					sess.close()
-				}()
-				buf := make([]byte, 65535)
-				var addrBuf [64]byte
-				for {
-					_ = sess.socket.SetReadDeadline(time.Now().Add(quicUDPIdle))
-					n, src, err := sess.socket.ReadFromUDPAddrPort(buf)
-					if err != nil {
-						if ne, ok := err.(net.Error); ok && ne.Timeout() {
-							if time.Since(time.Unix(0, sess.lastActive.Load())) >= quicUDPIdle {
-								return
-							}
-							continue
-						}
-						return
-					}
-					sess.lastActive.Store(time.Now().UnixNano())
-					pid := uint16(packetID.Add(1))
-					addrSlice := src.AppendTo(addrBuf[:0])
-					_ = protocol.SendFragmentedDatagramBytes(conn.SendDatagram, sess.id, pid, addrSlice, buf[:n], quicMaxDatagram)
-				}
-			})
-		}
-		mu.Unlock()
-
-		sess.lastActive.Store(time.Now().UnixNano())
-		_, _ = sess.socket.WriteToUDPAddrPort(payload, ap)
-	}
-
-	dispatchAddr := func(sessionID uint32, addrStr string, payload []byte) {
-		if ap, err := netip.ParseAddrPort(addrStr); err == nil {
-			dispatch(sessionID, ap, payload)
-			return
-		}
-		host, portStr, err := net.SplitHostPort(addrStr)
-		if err != nil {
-			return
-		}
-		portNum, err := strconv.ParseUint(portStr, 10, 16)
-		if err != nil {
-			return
-		}
-		port := uint16(portNum)
-		now := time.Now()
-		dnsMu.Lock()
-		entry, ok := dnsCache[host]
-		if ok && now.After(entry.expires) {
-			delete(dnsCache, host)
-			ok = false
-		}
-		dnsMu.Unlock()
-		if ok {
-			dispatch(sessionID, netip.AddrPortFrom(entry.ip, port), payload)
-			return
-		}
-		select {
-		case dnsSem <- struct{}{}:
-		default:
-			return
-		}
-		pktCopy := make([]byte, len(payload))
-		copy(pktCopy, payload)
-		wg.Go(func() {
-			defer func() { <-dnsSem }()
-			resolveCtx, cancel := context.WithTimeout(connCtx, quicDNSTimeout)
-			ips, err := net.DefaultResolver.LookupNetIP(resolveCtx, "ip", host)
-			cancel()
-			if err != nil || len(ips) == 0 {
-				return
-			}
-			ip := ips[0].Unmap()
-			dnsMu.Lock()
-			if len(dnsCache) >= quicMaxUDPSessions {
-				clear(dnsCache)
-			}
-			dnsCache[host] = quicDNSEntry{ip: ip, expires: time.Now().Add(quicDNSCacheTTL)}
-			dnsMu.Unlock()
-			dispatch(sessionID, netip.AddrPortFrom(ip, port), pktCopy)
-		})
-	}
-
-	for {
-		raw, err := conn.ReceiveDatagram(connCtx)
-		if err != nil {
-			return
-		}
-		dr, err := protocol.DecodeDatagramRaw(raw)
-		if err != nil {
-			continue
-		}
-		if dr.FragCount == 1 {
-			dispatchAddr(dr.SessionID, string(dr.Addr), dr.Payload)
-		} else {
-			addr, full, complete := defragger.Feed(protocol.QUICDatagram{
-				SessionID: dr.SessionID,
-				PacketID:  dr.PacketID,
-				FragID:    dr.FragID,
-				FragCount: dr.FragCount,
-				Addr:      string(dr.Addr),
-				Payload:   dr.Payload,
-			})
-			if !complete {
-				continue
-			}
-			dispatchAddr(dr.SessionID, addr, full)
-		}
-	}
 }

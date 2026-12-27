@@ -72,3 +72,55 @@ func TestProbeTimeout(t *testing.T) {
 		t.Fatal("正常空闲误触发超时")
 	}
 }
+
+func TestSetMaxDatagramSizeShrink(t *testing.T) {
+	s := NewSender(1400)
+	s.cwnd = 100
+	s.ssthresh = 80
+	s.core.savedCwnd = 90
+	beforeBytes := s.GetCongestionWindow()
+
+	// MTU 缩小不得 panic，且应保持字节窗口量级并同步更新 pacer。
+	s.SetMaxDatagramSize(1200)
+	if s.maxDatagramSize != 1200 || s.pacer.maxDatagramSize != 1200 {
+		t.Fatalf("MTU 未更新: sender=%d pacer=%d", s.maxDatagramSize, s.pacer.maxDatagramSize)
+	}
+	if got := s.GetCongestionWindow(); got < beforeBytes {
+		t.Fatalf("MTU 缩小后字节窗口异常收缩: got %d want >= %d", got, beforeBytes)
+	}
+	// 非正值忽略。
+	s.SetMaxDatagramSize(0)
+	s.SetMaxDatagramSize(-1)
+	if s.maxDatagramSize != 1200 {
+		t.Fatalf("非法 MTU 被接受: %d", s.maxDatagramSize)
+	}
+}
+
+func TestLongIdleTimestampNoWrap(t *testing.T) {
+	// 跨越 2^32 微秒（约 71.58 分钟），验证长连接保活后不因 32 位回绕异常。
+	c := coreState{
+		phase:     phaseCruise,
+		step:      1,
+		rtt:       50_000,
+		bw:        100_000,
+		since:     usecPerSec,
+		refreshed: usecPerSec,
+	}
+	afterTwoHours := usecPerSec + uint64((2*time.Hour).Microseconds())
+	a := ackIn{
+		now:   afterTwoHours,
+		rtt:   50_000,
+		srtt:  80_000, // > 1.3 * 50_000，触发 REF_RTT
+		acked: 1,
+		mss:   1250,
+		cwnd:  100,
+		state: caOpen,
+	}
+	c.decide(&a, 100, false, false, 100_000, 100_000, false, false)
+	if c.phase != phaseRefRTT {
+		t.Fatalf("跨越 72 分钟后未正确进入 REF_RTT，当前阶段 %d", c.phase)
+	}
+	if c.since != afterTwoHours {
+		t.Fatalf("since 时间戳截断: got %d want %d", c.since, afterTwoHours)
+	}
+}

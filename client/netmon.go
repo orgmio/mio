@@ -7,6 +7,16 @@ import (
 	"time"
 )
 
+func isNoiseInterface(name string) bool {
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"docker", "veth", "br-", "virbr", "awdl", "llw", "bridge", "vboxnet", "vmnet"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // networkFingerprint 采集当前活跃非回环网卡与有效 IP 列表，用于跨平台检测网络环境切换。
 func networkFingerprint() string {
 	ifaces, err := net.Interfaces()
@@ -15,7 +25,7 @@ func networkFingerprint() string {
 	}
 	var entries []string
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || isNoiseInterface(iface.Name) {
 			continue
 		}
 		addrs, err := iface.Addrs()

@@ -38,7 +38,7 @@ func parseLogLevel(s string) slog.Level {
 	}
 }
 
-func setupLog(cfg logConfig) (func() error, error) {
+func setupLog(cfg logConfig, console io.Writer) (func() error, error) {
 	prevSlog := slog.Default()
 	prevOut := log.Writer()
 	prevFlags := log.Flags()
@@ -54,7 +54,10 @@ func setupLog(cfg logConfig) (func() error, error) {
 		}, nil
 	}
 
-	var w io.Writer = os.Stderr
+	w := console
+	if w == nil {
+		w = os.Stderr
+	}
 	var f *os.File
 	isFile := false
 	if cfg.Output != "" {
@@ -67,7 +70,8 @@ func setupLog(cfg logConfig) (func() error, error) {
 		isFile = true
 	}
 
-	h := newLogHandler(w, parseLogLevel(cfg.Level), cfg.Timestamp, isFile)
+	color := !isFile && useColor(w)
+	h := newLogHandler(w, parseLogLevel(cfg.Level), cfg.Timestamp, isFile, color)
 	logger := slog.New(h)
 	slog.SetDefault(logger)
 	log.SetFlags(0)
@@ -84,6 +88,18 @@ func setupLog(cfg logConfig) (func() error, error) {
 	}, nil
 }
 
+func useColor(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
 type stdLogBridge struct {
 	logger *slog.Logger
 }
@@ -91,7 +107,7 @@ type stdLogBridge struct {
 func (b *stdLogBridge) Write(p []byte) (int, error) {
 	msg := strings.TrimRight(string(p), "\r\n")
 	if msg != "" {
-		b.logger.Info(msg)
+		b.logger.Warn(msg)
 	}
 	return len(p), nil
 }
@@ -102,18 +118,20 @@ type logHandler struct {
 	level     slog.Level
 	timestamp bool
 	isFile    bool
+	color     bool
 	start     time.Time
 	attrs     []slog.Attr
 	group     string
 }
 
-func newLogHandler(w io.Writer, level slog.Level, timestamp, isFile bool) *logHandler {
+func newLogHandler(w io.Writer, level slog.Level, timestamp, isFile, color bool) *logHandler {
 	return &logHandler{
 		mu:        &sync.Mutex{},
 		w:         w,
 		level:     level,
 		timestamp: timestamp,
 		isFile:    isFile,
+		color:     color,
 		start:     time.Now(),
 	}
 }
@@ -124,7 +142,7 @@ func (h *logHandler) Enabled(_ context.Context, level slog.Level) bool {
 
 func (h *logHandler) Handle(_ context.Context, r slog.Record) error {
 	var line bytes.Buffer
-	lvl := levelTag(r.Level)
+	lvl := levelTag(r.Level, h.color)
 	switch {
 	case h.timestamp:
 		t := r.Time
@@ -173,17 +191,22 @@ func (h *logHandler) WithGroup(name string) slog.Handler {
 	return &cp
 }
 
-func levelTag(l slog.Level) string {
+func levelTag(l slog.Level, color bool) string {
+	var tag, code string
 	switch {
 	case l < slog.LevelInfo:
-		return "DEBUG"
+		tag, code = "DEBUG", "\x1b[37m"
 	case l < slog.LevelWarn:
-		return "INFO"
+		tag, code = "INFO", "\x1b[36m"
 	case l < slog.LevelError:
-		return "WARN"
+		tag, code = "WARN", "\x1b[33m"
 	default:
-		return "ERROR"
+		tag, code = "ERROR", "\x1b[31m"
 	}
+	if !color {
+		return tag
+	}
+	return code + tag + "\x1b[0m"
 }
 
 func writeSanitized(line *bytes.Buffer, s string) {

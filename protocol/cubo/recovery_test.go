@@ -68,7 +68,7 @@ func TestRecoveryProbe(t *testing.T) {
 		c := coreState{step: 1, rtt: 100000}
 		a := ackIn{rtt: c.rtt, srtt: c.rtt, interval: c.rtt, mss: 1250, cwnd: 1000}
 		tick := func(acked, lost uint32) {
-			a.now += a.interval
+			a.now += uint64(a.interval)
 			a.prior = a.delivered
 			a.delivered += acked
 			a.acked, a.sample, a.lost, a.sampleLost = acked, acked, lost, lost
@@ -212,7 +212,7 @@ func TestProbeBackoff(t *testing.T) {
 	a := ackIn{flight: 120}
 	advance := func(delta uint32, bw uint32, want phase) {
 		t.Helper()
-		a.now += delta
+		a.now += uint64(delta)
 		c.decide(&a, 100, false, false, bw, bw, false, false)
 		if c.phase != want {
 			t.Fatalf("时间 %d，阶段 %d，期望 %d", a.now, c.phase, want)

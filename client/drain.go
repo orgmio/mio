@@ -14,6 +14,27 @@ type quicUse struct {
 	refs   int
 }
 
+func (r *Router) acquireQUIC(want PathSession) *quicUse {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != StateQUICActive || r.quic == nil || (want != nil && want != r.quic) {
+		return nil
+	}
+	if r.quic.Closed() {
+		if r.use != nil && r.use.PathSession == r.quic {
+			r.use = nil
+		}
+		r.quic = nil
+		r.state = StateTCPActive
+		return nil
+	}
+	if r.use == nil || r.use.PathSession != r.quic {
+		r.use = &quicUse{PathSession: r.quic, router: r}
+	}
+	r.use.refs++
+	return r.use
+}
+
 func (q *quicUse) release() error {
 	r := q.router
 	r.mu.Lock()

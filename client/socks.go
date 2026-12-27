@@ -3,7 +3,8 @@ package client
 import (
 	"context"
 	"errors"
-	"log"
+	"fmt"
+	"log/slog"
 	"net"
 
 	"github.com/things-go/go-socks5"
@@ -22,11 +23,17 @@ func NewSOCKS(up Upstream, udp bool) (*socks5.Server, error) {
 	}
 	s := &socks{up: up, udp: udp}
 	return socks5.NewServer(
-		socks5.WithLogger(socks5.NewLogger(log.Default())),
+		socks5.WithLogger(socksLogger{}),
 		socks5.WithResolver(s),
 		socks5.WithDialAndRequest(s.dial),
 		socks5.WithAssociateHandle(s.associate),
 	), nil
+}
+
+type socksLogger struct{}
+
+func (socksLogger) Errorf(format string, args ...any) {
+	slog.Error(fmt.Sprintf("outbound/socks5: "+format, args...))
 }
 
 type socks struct {
@@ -49,9 +56,6 @@ func (s *socks) dial(ctx context.Context, _ string, addr string, req *socks5.Req
 	}
 	if conn == nil {
 		return nil, errors.New("upstream returned no TCP stream")
-	}
-	if addr, ok := conn.LocalAddr().(*net.TCPAddr); ok && addr != nil {
-		return conn, nil
 	}
 	return stream{conn}, nil
 }

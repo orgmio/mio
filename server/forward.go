@@ -13,7 +13,10 @@ import (
 	"github.com/orgmio/mio/v2/protocol"
 )
 
-const inspectTimeout = 10 * time.Second
+const (
+	dialTimeout    = 10 * time.Second
+	inspectTimeout = 10 * time.Second
+)
 
 // Inspect 只用 Peek 查看前缀。take 为真时消费前 n 字节并接管，否则转发前 n 字节。
 // 返回 0, false, nil 或 protocol.ErrInvalidRequest 后永久透传。判定器不得消耗数据或保留缓冲区。
@@ -37,7 +40,7 @@ func Forward(ctx context.Context, client *net.TCPConn, dest string, inspect Insp
 }
 
 func forward(ctx context.Context, client *net.TCPConn, dest string, inspect Inspect, observer Observer) (*bufio.Reader, error) {
-	conn, err := new(net.Dialer).DialContext(ctx, "tcp", dest)
+	conn, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", dest)
 	if err != nil {
 		return nil, errors.Join(err, client.Close())
 	}
@@ -92,10 +95,11 @@ func forward(ctx context.Context, client *net.TCPConn, dest string, inspect Insp
 			return nil, errors.Join(io.ErrClosedPipe, client.Close())
 		}
 		// 旧站点可能阻塞在写客户端，先中断写入，再等下行协程退出。
+		// 若写入被超时打断，说明可能产生了半条记录写入，必须中止接管而非继续发错位响应。
 		if err = client.SetWriteDeadline(time.Now()); err == nil {
 			err = <-down
 			down = nil
-			if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) {
+			if errors.Is(err, net.ErrClosed) {
 				err = nil
 			}
 			if err = errors.Join(err, client.SetWriteDeadline(time.Time{}), ctx.Err()); err == nil {

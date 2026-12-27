@@ -37,6 +37,9 @@ func (s *Server) SetDest(dest string) {
 	if h, _, err := net.SplitHostPort(dest); err == nil {
 		dest = h
 	}
+	if net.ParseIP(dest) == nil {
+		dest = strings.TrimSuffix(dest, ".")
+	}
 	s.dest = dest
 }
 

@@ -33,7 +33,7 @@ func DefaultQUICConfig() *quic.Config {
 	}
 }
 
-// QUICServerTLS 使用服务端 Ed25519 私钥种子在内存中动态签发自签 X.509 证书（ALPN=h3）。
+// QUICServerTLS 在内存中动态签发标准 ECDSA P-256 自签 X.509 证书（ALPN=h3）。
 func QUICServerTLS(privateKey, dest string) (*tls.Config, error) {
 	return QUICServerTLSWithCert(privateKey, dest, "", "")
 }
@@ -100,7 +100,7 @@ func QUICServerTLSWithCert(privateKey, dest, certFile, keyFile string) (*tls.Con
 }
 
 // QUICClientTLS 构造客户端 QUIC TLS 1.3 配置。
-// 服务端身份在握手后的 HTTP/3 /auth 阶段通过 TLS Exporter 信道绑定 + Ed25519 签名严格验证。
+// 服务端身份在握手后的 HTTP/3 /auth 阶段通过叶证书 SHA-256 指纹与客户端 nonce 的 Ed25519 签名信道绑定严格验证。
 func QUICClientTLS(publicKey, dest string) (*tls.Config, error) {
 	if _, err := decodeKey(publicKey); err != nil {
 		return nil, err

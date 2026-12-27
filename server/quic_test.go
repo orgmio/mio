@@ -99,7 +99,13 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 	pubStr := base64.RawURLEncoding.EncodeToString(pub)
 
 	// 伪装站（本地 HTTPS 服务）
+	var leakedHeader string
 	camo := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, h := range []string{protocol.HeaderAuth, protocol.HeaderAuthNonce, protocol.HeaderCCRX, protocol.HeaderPadding} {
+			if r.Header.Get(h) != "" {
+				leakedHeader = h
+			}
+		}
 		w.WriteHeader(http.StatusTeapot)
 		_, _ = w.Write([]byte("camo-site"))
 	}))
@@ -272,6 +278,9 @@ func TestQUICEndToEndAuthProxyAndFallback(t *testing.T) {
 			t.Fatalf("unauthenticated /auth (%s) expected fallback, got status=%d body=%q err=%v", tc.name, authResp.StatusCode, authBody, err)
 		}
 	}
+	if leakedHeader != "" {
+		t.Fatalf("回落反代向伪装站泄漏了内部请求头 %q", leakedHeader)
+	}
 }
 
 func BenchmarkQUICDatagramCodec(b *testing.B) {
@@ -339,5 +348,122 @@ func TestQUICListenerFailure(t *testing.T) {
 	err = server.ServeQUIC(t.Context(), ln, "localhost", "localhost:443", base64.RawURLEncoding.EncodeToString(make([]byte, 32)), certHash, nil)
 	if err == nil || errors.Is(err, context.Canceled) {
 		t.Fatalf("监听失败被覆盖 %v", err)
+	}
+}
+
+func TestQUICIPv6DestAuth(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privStr := base64.RawURLEncoding.EncodeToString(priv.Seed())
+	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+
+	tlsConf, err := protocol.QUICServerTLS(privStr, "::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certHash, err := protocol.QUICServerCertHash(tlsConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", tlsConf, protocol.DefaultQUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- server.ServeQUIC(ctx, ln, "::1", "127.0.0.1:1", privStr, certHash, nil)
+	}()
+
+	sess, err := protocol.DialQUIC(ctx, ln.Addr().String(), "::1", pubStr, 0)
+	if err != nil {
+		t.Fatalf("裸 IPv6 dest DialQUIC 失败: %v", err)
+	}
+	_ = sess.Close()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("ServeQUIC 返回异常: %v", err)
+	}
+}
+
+type blockingUDPDialer struct {
+	called chan struct{}
+}
+
+func (blockingUDPDialer) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", addr)
+}
+
+func (d blockingUDPDialer) ListenUDP(ctx context.Context) (*net.UDPConn, error) {
+	select {
+	case d.called <- struct{}{}:
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return net.ListenUDP("udp", nil)
+}
+
+// 回归测试：QUIC 连接关闭时若仍有异步 UDP 域名解析在进行，ServeQUIC 必须迅速退出，不得新建泄漏的 60 秒 UDP 读协程。
+func TestQUICDatagramCloseDuringAsyncDNS(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privStr := base64.RawURLEncoding.EncodeToString(priv.Seed())
+	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+
+	tlsConf, err := protocol.QUICServerTLS(privStr, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certHash, err := protocol.QUICServerCertHash(tlsConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", tlsConf, protocol.DefaultQUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dialer := blockingUDPDialer{called: make(chan struct{}, 16)}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.ServeQUIC(ctx, ln, "localhost", "127.0.0.1:1", privStr, certHash, dialer)
+	}()
+
+	sess, err := protocol.DialQUIC(ctx, ln.Addr().String(), "localhost", pubStr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assoc, err := sess.OpenUDP(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 发送指向 localhost 域名的包触发服务端异步 DNS，并发送非法端口 0 包验证被忽略。
+	_ = assoc.Send("127.0.0.1:0", []byte("zero-port"))
+	for range 8 {
+		_ = assoc.Send("localhost:53", []byte("dns-race"))
+	}
+	_ = assoc.Close()
+	_ = sess.Close()
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ServeQUIC 返回异常: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ServeQUIC 关闭卡死（可能泄漏了未关闭的 UDP 读协程）")
 	}
 }

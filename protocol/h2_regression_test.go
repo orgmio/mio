@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -346,5 +347,229 @@ func TestH2PoolSmoothRotationOnSeqThreshold(t *testing.T) {
 	gotTail := make([]byte, len(tail))
 	if _, err := io.ReadFull(s1, gotTail); err != nil || !bytes.Equal(gotTail, tail) {
 		t.Fatalf("in-flight s1 read after rotation: %q err=%v", gotTail, err)
+	}
+}
+
+// 回归测试：客户端取消 CONNECT 流后，服务端应立即关闭对目标的 TCP 连接，不阻塞泄漏。
+func TestH2ConnectClientCancelClosesTarget(t *testing.T) {
+	targetClosed := make(chan struct{})
+	targetReady := make(chan struct{})
+	srvDialer := customDialer{
+		dialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			close(targetReady)
+			go func() {
+				defer c2.Close()
+				var b [1]byte
+				// 阻塞读取直到服务端关闭 c1（永不主动发数据或 FIN）。
+				_, _ = c2.Read(b[:])
+				close(targetClosed)
+			}()
+			return c1, nil
+		},
+	}
+
+	pool, _ := startTestH2Pair(t, 1, 0, srvDialer)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	s, err := pool.DialTCP(ctx, "silent.example:443")
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+	<-targetReady
+
+	// 客户端立即取消并关闭流，服务端必须迅速中断 target.Read 并关闭目标连接。
+	_ = s.Close()
+	select {
+	case <-targetClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("客户端取消 H2 CONNECT 流后，服务端未关闭目标连接")
+	}
+}
+
+// 回归测试：H2Pool.Reset 退役旧槽位而不中断在途流，后续新流建立新连接。
+func TestH2PoolResetRetiresOldSlot(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	pool, dials := startTestH2Pair(t, 1, 0, nil)
+	s1, err := pool.DialTCP(context.Background(), echoLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+
+	pool.Reset()
+
+	s2, err := pool.DialTCP(context.Background(), echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("Reset 后新流建连失败: %v", err)
+	}
+	defer s2.Close()
+
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("Reset 后应建立新隧道连接，dials=%d want 2", got)
+	}
+
+	msg := []byte("inflight-after-reset")
+	if _, err := s1.Write(msg); err != nil {
+		t.Fatalf("Reset 不应中断在途流写入: %v", err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(s1, buf); err != nil || !bytes.Equal(buf, msg) {
+		t.Fatalf("Reset 不应中断在途流读取: %q err=%v", buf, err)
+	}
+}
+
+// 回归测试：裸 IPv6 dest 下 H2 OpenUDP 可正常建流，且超长数据报返回 ErrDatagramTooLarge。
+func TestH2UDPIPv6DestAndTooLarge(t *testing.T) {
+	var key [32]byte
+	var ivC2S, ivS2C [12]byte
+	_, _ = rand.Read(key[:])
+	_, _ = rand.Read(ivC2S[:])
+	_, _ = rand.Read(ivS2C[:])
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer ln.Close()
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				tc, err := protocol.NewTunnel(c, key[:], ivC2S, key[:], ivS2C, nil)
+				if err != nil {
+					return
+				}
+				_ = protocol.ServeH2(ctx, tc, nil)
+			}(raw)
+		}
+	}()
+
+	pool := protocol.NewH2Pool(func(dctx context.Context) (*protocol.TunnelConn, error) {
+		raw, err := (&net.Dialer{}).DialContext(dctx, "tcp", ln.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return protocol.NewTunnel(raw, key[:], ivS2C, key[:], ivC2S, nil)
+	}, "::1", 1)
+	defer pool.Close()
+
+	u, err := pool.OpenUDP(ctx)
+	if err != nil {
+		t.Fatalf("裸 IPv6 dest OpenUDP 失败: %v", err)
+	}
+	defer u.Close()
+
+	if err := u.Send("127.0.0.1:53", make([]byte, 65505)); !errors.Is(err, protocol.ErrDatagramTooLarge) {
+		t.Fatalf("H2UDP 超限应返回 ErrDatagramTooLarge，实际为 %v", err)
+	}
+}
+
+// 回归测试：已有健康热槽位时，第 2 条并发请求直接复用热连接，不被新槽位慢拨号阻塞。
+func TestH2PoolReusesHotSlotWithoutBlockingOnSlowExpand(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	var key [32]byte
+	var ivC2S, ivS2C [12]byte
+	_, _ = rand.Read(key[:])
+	_, _ = rand.Read(ivC2S[:])
+	_, _ = rand.Read(ivS2C[:])
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer ln.Close()
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				tc, err := protocol.NewTunnel(c, key[:], ivC2S, key[:], ivS2C, nil)
+				if err != nil {
+					return
+				}
+				_ = protocol.ServeH2(ctx, tc, nil)
+			}(raw)
+		}
+	}()
+
+	var dials atomic.Int32
+	pool := protocol.NewH2Pool(func(dctx context.Context) (*protocol.TunnelConn, error) {
+		if dials.Add(1) > 1 {
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-dctx.Done():
+				return nil, dctx.Err()
+			}
+		}
+		raw, err := (&net.Dialer{}).DialContext(dctx, "tcp", ln.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return protocol.NewTunnel(raw, key[:], ivS2C, key[:], ivC2S, nil)
+	}, "example.com", 4)
+	defer pool.Close()
+
+	s1, err := pool.DialTCP(ctx, echoLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+
+	start := time.Now()
+	s2, err := pool.DialTCP(ctx, echoLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("热槽位可用时第 2 条请求被新槽位慢拨号阻塞了 %v", elapsed)
 	}
 }

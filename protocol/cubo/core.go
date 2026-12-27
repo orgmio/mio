@@ -31,7 +31,8 @@ const (
 )
 
 type ackIn struct {
-	now, rtt, srtt, sendSpan, ackSpan, interval, mss  uint32
+	now                                              uint64
+	rtt, srtt, sendSpan, ackSpan, interval, mss      uint32
 	delivered, prior, acked, lost, sample, sampleLost uint32
 	bytes, pace, limit                                uint64
 	totalBytes                                        uint64
@@ -61,7 +62,8 @@ type feedback struct {
 type coreState struct {
 	history                                          [16]uint32
 	index                                            uint8
-	bw, rtt, refreshed, since, next                  uint32
+	bw, rtt, next                                    uint32
+	refreshed, since                                 uint64
 	baseline, rawBase, suspect, savedCwnd, candidate uint32
 	phase                                            phase
 	step, streak, stall, samples, backoff            uint8
@@ -357,7 +359,7 @@ func (c *coreState) probeGain() uint32 {
 	return g
 }
 
-func (c *coreState) enter(now uint32, p phase, slow bool) {
+func (c *coreState) enter(now uint64, p phase, slow bool) {
 	c.phase, c.since, c.slow, c.refresh = p, now, slow, false
 	c.start = startup{}
 	if p == phaseFastStart {
@@ -370,7 +372,7 @@ func (c *coreState) enter(now uint32, p phase, slow bool) {
 	}
 }
 
-func (c *coreState) lightDrain(now uint32) {
+func (c *coreState) lightDrain(now uint64) {
 	delivery := c.start.delivery
 	c.enter(now, phaseDrain, false)
 	c.start.delivery = delivery
@@ -384,7 +386,11 @@ func (c *coreState) recoveryCongested(a *ackIn) bool {
 
 func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint32, probe, overflowed bool) {
 	now, f := a.now, c.prev
-	t, r := uint64(now-c.since), uint64(c.rtt)
+	var t uint64
+	if now > c.since {
+		t = now - c.since
+	}
+	r := uint64(c.rtt)
 	switch {
 	case a.state >= caCWR:
 		if c.phase != phaseDrain || !c.slow {
@@ -450,7 +456,10 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 		if c.slow {
 			wait = max(wait, 2)
 		}
-		age := now - c.refreshed
+		var age uint64
+		if now > c.refreshed {
+			age = now - c.refreshed
+		}
 		switch {
 		case age >= 45_000_000 && uint64(a.srtt)*10 > r*13:
 			c.enter(now, phaseRefRTT, false)
@@ -509,7 +518,11 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 		if fresh || (c.samples > 0 && c.low) || (t >= 150000 && 2*t >= 5*r) {
 			if !fresh {
 				if c.samples > 0 {
-					c.refreshed = now - 35_000_000
+					if now > 35_000_000 {
+						c.refreshed = now - 35_000_000
+					} else {
+						c.refreshed = 0
+					}
 				} else {
 					c.refreshed = now
 					c.tried = false

@@ -22,7 +22,6 @@ const (
 
 	h2UDPPath            = "/mio-udp"
 	defaultStreamTimeout = 3 * time.Second
-	udpTargetIdle        = 60 * time.Second
 )
 
 var copyPool = sync.Pool{
@@ -46,9 +45,13 @@ type H2Pool struct {
 	streamTimeout time.Duration
 	tr            *http2.Transport
 
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	mu      sync.Mutex
 	slots   []*h2Slot
 	dialing []chan struct{}
+	epoch   uint64
 	closed  atomic.Bool
 }
 
@@ -59,6 +62,7 @@ type h2Slot struct {
 	lastUsed  atomic.Int64
 	dead      atomic.Bool
 	retired   atomic.Bool
+	probing   atomic.Bool
 	closeOnce sync.Once
 }
 
@@ -67,6 +71,7 @@ func NewH2Pool(dial func(context.Context) (*TunnelConn, error), dest string, siz
 	if size <= 0 {
 		size = H2PoolSize
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &H2Pool{
 		dial:          dial,
 		dest:          dest,
@@ -78,6 +83,8 @@ func NewH2Pool(dial func(context.Context) (*TunnelConn, error), dest string, siz
 			ReadIdleTimeout:            45 * time.Second,
 			PingTimeout:                10 * time.Second,
 		},
+		ctx:     ctx,
+		cancel:  cancel,
 		slots:   make([]*h2Slot, size),
 		dialing: make([]chan struct{}, size),
 	}
@@ -167,10 +174,30 @@ func (p *H2Pool) acquire(ctx context.Context) (*h2Slot, error) {
 			}
 		}
 
-		// 有空闲槽位（且当前最优槽位已有负载或尚无任何连接）时，按槽位占位去重，最多并发建连 size 条。
-		if emptyIdx >= 0 && (best == nil || best.active.Load() > 0) {
+		// 已有健康热槽位时直接复用，同时在后台异步预热空闲槽位，避免阻塞新请求 3-4 RTT。
+		if best != nil {
+			needWarm := emptyIdx >= 0 && best.active.Load() > 0
+			var warmCh chan struct{}
+			var epoch uint64
+			if needWarm {
+				warmCh = make(chan struct{})
+				p.dialing[emptyIdx] = warmCh
+				epoch = p.epoch
+			}
+			best.active.Add(1)
+			best.lastUsed.Store(time.Now().UnixNano())
+			p.mu.Unlock()
+			if needWarm {
+				go p.warmSlot(emptyIdx, warmCh, epoch)
+			}
+			return best, nil
+		}
+
+		// 尚无任何可用连接且有空闲槽位：按槽位占位去重，最多并发建连 size 条。
+		if emptyIdx >= 0 {
 			ch := make(chan struct{})
 			p.dialing[emptyIdx] = ch
+			epoch := p.epoch
 			p.mu.Unlock()
 
 			fresh, err := p.openSlot(ctx)
@@ -179,13 +206,6 @@ func (p *H2Pool) acquire(ctx context.Context) (*h2Slot, error) {
 			p.dialing[emptyIdx] = nil
 			close(ch)
 			if err != nil {
-				// 建连失败且已有健康槽位时退回复用，否则返回错误。
-				if best != nil && best.healthy() {
-					best.active.Add(1)
-					best.lastUsed.Store(time.Now().UnixNano())
-					p.mu.Unlock()
-					return best, nil
-				}
 				p.mu.Unlock()
 				return nil, err
 			}
@@ -194,18 +214,16 @@ func (p *H2Pool) acquire(ctx context.Context) (*h2Slot, error) {
 				fresh.close()
 				return nil, net.ErrClosed
 			}
+			if p.epoch != epoch {
+				p.mu.Unlock()
+				fresh.close()
+				continue
+			}
 			p.slots[emptyIdx] = fresh
 			fresh.active.Add(1)
 			fresh.lastUsed.Store(time.Now().UnixNano())
 			p.mu.Unlock()
 			return fresh, nil
-		}
-
-		if best != nil {
-			best.active.Add(1)
-			best.lastUsed.Store(time.Now().UnixNano())
-			p.mu.Unlock()
-			return best, nil
 		}
 		p.mu.Unlock()
 
@@ -220,6 +238,35 @@ func (p *H2Pool) acquire(ctx context.Context) (*h2Slot, error) {
 		}
 		return nil, errors.New("no healthy HTTP/2 tunnel slot available")
 	}
+}
+
+func (p *H2Pool) warmSlot(idx int, ch chan struct{}, epoch uint64) {
+	dialCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+	defer cancel()
+	fresh, err := p.openSlot(dialCtx)
+	if err == nil {
+		// 主动发出 PING，使客户端首帧立即发出并通过服务端 VerifyFirst，避免预热空槽位在 10s 后被服务端超时掐断。
+		if err = fresh.cc.Ping(dialCtx); err != nil {
+			fresh.close()
+			fresh = nil
+		}
+	}
+
+	p.mu.Lock()
+	p.dialing[idx] = nil
+	close(ch)
+	if err != nil {
+		p.mu.Unlock()
+		return
+	}
+	if p.closed.Load() || p.epoch != epoch || p.slots[idx] != nil {
+		p.mu.Unlock()
+		fresh.close()
+		return
+	}
+	fresh.lastUsed.Store(time.Now().UnixNano())
+	p.slots[idx] = fresh
+	p.mu.Unlock()
 }
 
 func (p *H2Pool) openSlot(ctx context.Context) (*h2Slot, error) {
@@ -266,6 +313,9 @@ func (p *H2Pool) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 		_ = pw.Close()
 		_ = pr.Close()
 		slot.release()
+		if resp.StatusCode == http.StatusBadGateway {
+			return nil, fmt.Errorf("%w: HTTP/2 CONNECT status %d", ErrRemoteDial, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("HTTP/2 CONNECT failed: status %d", resp.StatusCode)
 	}
 	c := &h2StreamConn{
@@ -290,7 +340,7 @@ func (p *H2Pool) OpenUDP(ctx context.Context) (*H2UDP, error) {
 
 	pr, pw := io.Pipe()
 	reqCtx, cancel := context.WithCancel(context.Background())
-	dest := p.dest
+	dest := formatHostForURL(p.dest)
 	if dest == "" {
 		dest = "localhost"
 	}
@@ -361,14 +411,19 @@ func (p *H2Pool) roundTripWithTimeout(ctx context.Context, reqCancel context.Can
 			}
 		}
 		reqCancel()
-		// 通过 HTTP/2 PING 区分“单个慢目标超时”与“隧道连接假死”，避免误杀同连接上的健康流。
-		pingTimeout := min(time.Second, p.streamTimeout)
-		pingCtx, pingCancel := context.WithTimeout(context.Background(), pingTimeout)
-		pingErr := slot.cc.Ping(pingCtx)
-		pingCancel()
-		if pingErr != nil || !slot.cc.CanTakeNewRequest() {
-			slot.dead.Store(true)
-			slot.retire(true)
+		// 异步 PING 探活，避免在慢目标超时路径上继续同步阻塞调用方 1 秒。
+		if slot.probing.CompareAndSwap(false, true) {
+			pingTimeout := min(time.Second, p.streamTimeout)
+			go func() {
+				defer slot.probing.Store(false)
+				pingCtx, pingCancel := context.WithTimeout(p.ctx, pingTimeout)
+				pingErr := slot.cc.Ping(pingCtx)
+				pingCancel()
+				if pingErr != nil || !slot.cc.CanTakeNewRequest() {
+					slot.dead.Store(true)
+					slot.retire(true)
+				}
+			}()
 		}
 		return nil, context.DeadlineExceeded
 	case <-ctx.Done():
@@ -382,11 +437,26 @@ func (p *H2Pool) roundTripWithTimeout(ctx context.Context, reqCancel context.Can
 	}
 }
 
+// Reset 退役池中当前所有连接槽位而不中断在途流，网络切换后新请求立即重建连接。
+func (p *H2Pool) Reset() {
+	p.mu.Lock()
+	p.epoch++
+	slots := p.slots
+	p.slots = make([]*h2Slot, p.size)
+	p.mu.Unlock()
+	for _, s := range slots {
+		if s != nil {
+			s.retire(false)
+		}
+	}
+}
+
 // Close 关闭连接池内所有 HTTP/2 隧道连接。
 func (p *H2Pool) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	p.cancel()
 	p.mu.Lock()
 	slots := p.slots
 	p.slots = make([]*h2Slot, p.size)
@@ -471,180 +541,4 @@ func (u *H2UDP) Close() error {
 		}
 	})
 	return err
-}
-
-// ProxyDialer 定义服务端出站 TCP/UDP 拨号能力，nil 时使用标准网络默认实现。
-type ProxyDialer interface {
-	DialTCP(ctx context.Context, addr string) (net.Conn, error)
-	ListenUDP(ctx context.Context) (*net.UDPConn, error)
-}
-
-type defaultProxyDialer struct{}
-
-func (defaultProxyDialer) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
-	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
-}
-
-func (defaultProxyDialer) ListenUDP(context.Context) (*net.UDPConn, error) {
-	return net.ListenUDP("udp", nil)
-}
-
-// ServeH2 在已验证的 TCP 隧道上运行服务端 HTTP/2 代理（支持 CONNECT 与 POST /mio-udp）。
-func ServeH2(ctx context.Context, conn *TunnelConn, dialer ProxyDialer) error {
-	if err := conn.VerifyFirst(); err != nil {
-		_ = conn.Close()
-		return err
-	}
-	if dialer == nil {
-		dialer = defaultProxyDialer{}
-	}
-	srv := &http2.Server{
-		MaxReadFrameSize:             16 << 10,
-		MaxUploadBufferPerConnection: 16 << 20,
-		MaxUploadBufferPerStream:     4 << 20,
-	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodConnect:
-			serveH2Connect(w, r, dialer)
-		case r.Method == http.MethodPost && r.URL.Path == h2UDPPath:
-			serveH2UDP(w, r, dialer)
-		default:
-			http.Error(w, "not found", http.StatusNotFound)
-		}
-	})
-	srv.ServeConn(conn, &http2.ServeConnOpts{
-		Context: ctx,
-		Handler: handler,
-	})
-	return nil
-}
-
-type flushWriter struct {
-	w http.ResponseWriter
-	f http.Flusher
-}
-
-func (fw flushWriter) Write(p []byte) (int, error) {
-	n, err := fw.w.Write(p)
-	if n > 0 && fw.f != nil {
-		fw.f.Flush()
-	}
-	return n, err
-}
-
-func serveH2Connect(w http.ResponseWriter, r *http.Request, dialer ProxyDialer) {
-	target, err := dialer.DialTCP(r.Context(), r.Host)
-	if err != nil {
-		http.Error(w, "dial failed", http.StatusBadGateway)
-		return
-	}
-	defer target.Close()
-
-	flusher, _ := w.(http.Flusher)
-	w.WriteHeader(http.StatusOK)
-	if flusher != nil {
-		flusher.Flush()
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		bufPtr := copyPool.Get().(*[]byte)
-		defer copyPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(target, r.Body, *bufPtr)
-		if cw, ok := target.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-
-	bufPtr := copyPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(flushWriter{w: w, f: flusher}, target, *bufPtr)
-	copyPool.Put(bufPtr)
-	// 目标先结束时必须关闭 r.Body 解除上行读取阻塞，防止服务端与客户端互相等待死锁。
-	_ = target.Close()
-	_ = r.Body.Close()
-	<-done
-}
-
-func serveH2UDP(w http.ResponseWriter, r *http.Request, dialer ProxyDialer) {
-	udpConn, err := dialer.ListenUDP(r.Context())
-	if err != nil {
-		http.Error(w, "udp unavailable", http.StatusBadGateway)
-		return
-	}
-	defer udpConn.Close()
-
-	flusher, _ := w.(http.Flusher)
-	w.WriteHeader(http.StatusOK)
-	if flusher != nil {
-		flusher.Flush()
-	}
-
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-
-	var lastActive atomic.Int64
-	lastActive.Store(time.Now().UnixNano())
-
-	var writeMu sync.Mutex
-	downDone := make(chan struct{})
-	go func() {
-		defer close(downDone)
-		defer r.Body.Close()
-		rxBuf := udpBufPool.Get().(*[65765]byte)
-		defer udpBufPool.Put(rxBuf)
-		txBuf := udpBufPool.Get().(*[65765]byte)
-		defer udpBufPool.Put(txBuf)
-		for {
-			_ = udpConn.SetReadDeadline(time.Now().Add(udpTargetIdle))
-			n, src, err := udpConn.ReadFromUDPAddrPort(rxBuf[:maxUDPPayload])
-			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					if time.Since(time.Unix(0, lastActive.Load())) >= udpTargetIdle {
-						return
-					}
-					continue
-				}
-				return
-			}
-			lastActive.Store(time.Now().UnixNano())
-			frameLen, err := EncodeUDPAddrPortFrame(txBuf[:], src, rxBuf[:n])
-			if err != nil {
-				continue
-			}
-			writeMu.Lock()
-			_, werr := w.Write(txBuf[:frameLen])
-			if werr == nil && flusher != nil {
-				flusher.Flush()
-			}
-			writeMu.Unlock()
-			if werr != nil {
-				return
-			}
-		}
-	}()
-
-	payloadBuf := udpBufPool.Get().(*[65765]byte)
-	defer udpBufPool.Put(payloadBuf)
-	for {
-		addr, ap, n, err := ReadUDPFrame(r.Body, payloadBuf[:maxUDPPayload])
-		if err != nil {
-			break
-		}
-		lastActive.Store(time.Now().UnixNano())
-		if !ap.IsValid() {
-			resolved, err := net.ResolveUDPAddr("udp", addr)
-			if err != nil {
-				continue
-			}
-			ap = resolved.AddrPort()
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		_, _ = udpConn.WriteToUDPAddrPort(payloadBuf[:n], ap)
-	}
-	_ = udpConn.Close()
-	<-downDone
 }

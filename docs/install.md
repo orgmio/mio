@@ -18,8 +18,6 @@
 curl -fsSL https://raw.githubusercontent.com/orgmio/mio/refs/heads/stable/docs/scripts/mio-install.sh -o mio-install.sh && bash mio-install.sh
 ```
 
-再次运行脚本会保留已有配置。安装脚本通过 `mio node-info --details` 读取传输模式和实际目标端口。旧版本缺少这个选项时，脚本会提示手动核对配置，并跳过自动添加 UFW 规则。已有的防火墙规则会保留。
-
 ### 终端连节点
 
 客户端脚本直接用 Bash 解析[分享链接](share-uri.md)。用服务端输出的完整链接替换示例。若自动获取公网地址失败，请手动替换链接中的服务器 IP。分享链接包含访问凭据，请妥善保存。
@@ -45,7 +43,7 @@ mio基于Go语言编写，所以产物是一个二进制文件。
 
 LibC的话虽然mio不包含任何C语言代码，但是DNS解析部分仍旧需要使用宿主机的DNS模块，所以选择正确的C语言库可以提升性能。
 
-当然，对于arm指令集的平台，因为github actions的ubuntu-latest-arm半天开不出来机器，所以这里只能编译为静态文件，也就是后面没有-libc名。
+对于 ARM64 平台，发布页同时提供静态版 `mio-linux-arm64` 以及交叉编译的 `mio-linux-arm64v9.2-glibc`。
 
 对于我们不支持的平台，您也可以手动编译，参照[从源码编译](compile.md)，或提交issue要求支持。
 

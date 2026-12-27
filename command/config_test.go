@@ -203,3 +203,16 @@ func TestQUICCertConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeTrailingDotDest(t *testing.T) {
+	out, in := configs()
+	out = strings.Replace(out, `dest = "example.org"`, `dest = "example.org."`, 1)
+	in = strings.Replace(in, `dest = "example.org"`, `dest = "example.org."`, 1)
+	cfg, err := loadConfig(writeConfig(t, in+out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.In.Dest != "example.org" || cfg.Out.Dest != "example.org" {
+		t.Fatalf("未归一化尾随点号: in=%q out=%q", cfg.In.Dest, cfg.Out.Dest)
+	}
+}

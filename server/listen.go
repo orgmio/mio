@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"log"
+	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"sync"
+	"time"
 )
 
 // Session 保存单条连接的握手状态。Inspect 遵循 Forward 的判定约定。
@@ -30,7 +32,18 @@ func Listen(ctx context.Context, addr, dest string, newSession func() Session) e
 	if err != nil {
 		return err
 	}
-	return serve(ctx, l.(*net.TCPListener), dest, newSession)
+	return Serve(ctx, l.(*net.TCPListener), dest, newSession)
+}
+
+// Serve 在已绑定的 TCP 监听器上转发连接，行为与 Listen 相同。
+func Serve(ctx context.Context, l *net.TCPListener, dest string, newSession func() Session) error {
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, l.Close())
+	}
+	if _, _, err := net.SplitHostPort(dest); err != nil {
+		return errors.Join(err, l.Close())
+	}
+	return serve(ctx, l, dest, newSession)
 }
 
 func serve(ctx context.Context, l *net.TCPListener, dest string, newSession func() Session) error {
@@ -39,19 +52,39 @@ func serve(ctx context.Context, l *net.TCPListener, dest string, newSession func
 	context.AfterFunc(ctx, func() { closed <- l.Close() })
 
 	var wg sync.WaitGroup
+	var tempDelay time.Duration
 	for {
 		client, err := l.AcceptTCP()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
-				err = ctx.Err()
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+					err = ctx.Err()
+				}
+				cancel()
+				wg.Wait()
+				return errors.Join(err, <-closed)
 			}
-			cancel()
-			wg.Wait()
-			return errors.Join(err, <-closed)
+			if tempDelay == 0 {
+				tempDelay = 5 * time.Millisecond
+			} else {
+				tempDelay = min(tempDelay*2, time.Second)
+			}
+			slog.Error(fmt.Sprintf("inbound/tcp: accept error: %s; retrying in %v", failure(err), tempDelay))
+			timer := time.NewTimer(tempDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				cancel()
+				wg.Wait()
+				return errors.Join(ctx.Err(), <-closed)
+			case <-timer.C:
+			}
+			continue
 		}
+		tempDelay = 0
 		wg.Go(func() {
 			if err := handle(ctx, client, dest, newSession); err != nil && ctx.Err() == nil {
-				log.Printf("TCP %s: %s", client.RemoteAddr(), failure(err))
+				slog.Warn(fmt.Sprintf("inbound/tcp: %s: %s", client.RemoteAddr(), failure(err)))
 			}
 		})
 	}
