@@ -14,7 +14,7 @@ type LinkStats struct {
 	MinRTT time.Duration
 }
 
-// QualityProvider 由支持实时链路质量采样的 PathSession 实现（如 QUICSession + cubo）。
+// QualityProvider 由支持实时链路质量采样的 PathSession 实现（如 QUICSession + BBR）。
 type QualityProvider interface {
 	LinkStats() LinkStats
 }

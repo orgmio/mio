@@ -24,7 +24,7 @@ flowchart TD
         QUICPath --> QTLS["QUIC TLS 1.3 (自定义证书或标准 ECDSA P-256 自签)"]
         QTLS --> H3Mode{"HTTP/3 /auth 协商 + 证书指纹绑定验签"}
         H3Mode -->|"协商失败 / 普通请求"| Fallback["反向代理转发至伪装站点"]
-        H3Mode -->|"协商成功 (233 + 验签通过)"| Native["Hysteria 2 传输层 + Cubo 拥塞控制"]
+        H3Mode -->|"协商成功 (233 + 验签通过)"| Native["Hysteria 2 传输层 + BBR 拥塞控制"]
         Native --> QTCP["TCP 代理：QUIC 原生双向流 (0x401)"]
         Native --> QUDP["UDP 代理：QUIC Datagram + 分片"]
     end
@@ -215,7 +215,7 @@ QUIC 建连完成后，客户端通过 HTTP/3 发送模式协商请求（对齐 
   - `:path`: `/auth`
   - `MIO-Auth`: 由服务端 Ed25519 公钥派生的认证令牌（`base64url(SHA256("mio-v4-quic-auth" || server_pub))`），服务端常量时间比对通过后才允许进入代理模式。
   - `MIO-Auth-Nonce`: 客户端为本次连接生成的 16 字节随机数，无填充 base64url 编码。
-  - `MIO-CC-RX`: 客户端期望最大接收速率（十进制字节/秒，`0` 表示由 Cubo 自动探测）。
+  - `MIO-CC-RX`: 客户端期望最大接收速率（十进制字节/秒，`0` 表示由 BBR 自动探测）。
   - `MIO-Padding`: 随机长度 ASCII 填充字符串，打散协商包特征。
 
 - **证书指纹信道绑定签名公式**：

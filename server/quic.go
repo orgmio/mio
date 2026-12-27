@@ -22,7 +22,7 @@ import (
 	"github.com/apernet/quic-go/http3"
 
 	"github.com/orgmio/mio/v2/protocol"
-	"github.com/orgmio/mio/v2/protocol/cubo"
+	"github.com/orgmio/mio/v2/protocol/bbr"
 )
 
 const quicStreamHandshakeTimeout = 10 * time.Second
@@ -137,7 +137,7 @@ func newFallbackProxy(dest, destAddr string) (http.Handler, *http.Transport) {
 }
 
 func serveQUICConn(ctx context.Context, conn *quic.Conn, dest, authToken, privateKey string, certHash []byte, fallback http.Handler, dialer protocol.ProxyDialer) {
-	sender := cubo.NewSender(conn.InitialPacketSize())
+	sender := bbr.NewSender(conn.InitialPacketSize())
 	conn.SetCongestionControl(sender)
 
 	var authed atomic.Bool

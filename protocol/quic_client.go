@@ -18,7 +18,7 @@ import (
 	"github.com/apernet/quic-go/qlogwriter"
 
 	"github.com/orgmio/mio/v2/internal/quictrace"
-	"github.com/orgmio/mio/v2/protocol/cubo"
+	"github.com/orgmio/mio/v2/protocol/bbr"
 )
 
 const defaultQUICStreamTimeout = 5 * time.Second
@@ -26,7 +26,7 @@ const defaultQUICStreamTimeout = 5 * time.Second
 // QUICSession 表示一条已完成公钥验证与 HTTP/3 /auth 协商的 QUIC 代理会话。
 type QUICSession struct {
 	conn       *quic.Conn
-	sender     *cubo.Sender
+	sender     *bbr.Sender
 	h3cc       *http3.ClientConn
 	udpEnabled bool
 	maxDgram   atomic.Int32
@@ -48,7 +48,7 @@ func formatHostForURL(host string) string {
 	return host
 }
 
-// DialQUIC 建立 QUIC 连接、安装 cubo 拥塞控制并通过 HTTP/3 /auth 完成模式协商。
+// DialQUIC 建立 QUIC 连接、安装 BBR 拥塞控制并通过 HTTP/3 /auth 完成模式协商。
 func DialQUIC(ctx context.Context, addr, dest, publicKey string, rxBps uint64) (*QUICSession, error) {
 	return PortJump{}.DialQUIC(ctx, addr, dest, publicKey, rxBps)
 }
@@ -71,7 +71,7 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 	if err != nil {
 		return nil, err
 	}
-	sender := cubo.NewSender(conn.InitialPacketSize())
+	sender := bbr.NewSender(conn.InitialPacketSize())
 	conn.SetCongestionControl(sender)
 
 	// EnableDatagrams 在 HTTP/3 层置 false，由会话直接接管 RFC 9221 原生 QUIC Datagram。
@@ -140,10 +140,10 @@ func (j PortJump) DialQUIC(ctx context.Context, addr, dest, publicKey string, rx
 // Context 返回底层 QUIC 连接生命周期上下文。
 func (s *QUICSession) Context() context.Context { return s.conn.Context() }
 
-// Stats 返回 cubo 拥塞控制器实时统计的确认/丢包计数与 RTT（用于选路器链路质量监测）。
-func (s *QUICSession) Stats() cubo.Stats {
+// Stats 返回 BBR 拥塞控制器实时统计的确认/丢包计数与 RTT（用于选路器链路质量监测）。
+func (s *QUICSession) Stats() bbr.Stats {
 	if s.sender == nil {
-		return cubo.Stats{}
+		return bbr.Stats{}
 	}
 	return s.sender.Stats()
 }

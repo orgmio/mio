@@ -17,7 +17,7 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/orgmio/mio/v2/protocol"
-	"github.com/orgmio/mio/v2/protocol/cubo"
+	"github.com/orgmio/mio/v2/protocol/bbr"
 	"github.com/orgmio/mio/v2/server"
 )
 
@@ -193,7 +193,7 @@ func TestPortJumpKeepsCongestionControl(t *testing.T) {
 	}
 	defer ln.Close()
 
-	senderCh := make(chan *cubo.Sender, 1)
+	senderCh := make(chan *bbr.Sender, 1)
 	srvDone := make(chan error, 1)
 	go func() {
 		conn, err := ln.Accept(ctx)
@@ -202,7 +202,7 @@ func TestPortJumpKeepsCongestionControl(t *testing.T) {
 			return
 		}
 		defer conn.CloseWithError(protocol.QUICCloseErrOK, "")
-		sender := cubo.NewSender(conn.InitialPacketSize())
+		sender := bbr.NewSender(conn.InitialPacketSize())
 		conn.SetCongestionControl(sender)
 		senderCh <- sender
 
@@ -261,7 +261,7 @@ func TestPortJumpKeepsCongestionControl(t *testing.T) {
 	}
 	defer sess.Close()
 
-	var sender *cubo.Sender
+	var sender *bbr.Sender
 	select {
 	case sender = <-senderCh:
 	case <-ctx.Done():
@@ -325,6 +325,6 @@ func TestPortJumpKeepsCongestionControl(t *testing.T) {
 
 	ackedAfter := sender.Stats().Acked
 	if ackedAfter <= ackedBefore+10 {
-		t.Fatalf("端口跳跃后服务端 Cubo 未再收到确认（可能已被路径迁移替换为 NewReno）：before=%d after=%d", ackedBefore, ackedAfter)
+		t.Fatalf("端口跳跃后服务端 BBR 未再收到确认（可能已被路径迁移替换为 NewReno）：before=%d after=%d", ackedBefore, ackedAfter)
 	}
 }

@@ -47,7 +47,7 @@ type RouterConfig struct {
 	PublicKey string
 	Padding   *protocol.PaddingScheme
 
-	// 可选注入，留空时使用真实 MIO v4 TCP（4 条 H2）与 QUIC（Hysteria 2 + cubo）实现。
+	// 可选注入，留空时使用真实 MIO v4 TCP（4 条 H2）与 QUIC（Hysteria 2 + BBR）实现。
 	TCP      PathSession
 	DialQUIC func(ctx context.Context) (PathSession, error)
 

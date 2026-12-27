@@ -98,6 +98,7 @@ jobs:
           body: |
             # 📝 更新日志
             - 修复和改进
+            - 我把越修越坏的cubo换成了bbr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
