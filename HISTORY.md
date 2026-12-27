@@ -1,3 +1,9 @@
+## 2026-12-27 15:25:00 UTC+0800
+
+> 高抖动跨境线路下 Cubo `brake()` 误判排队导致起速与探测锁死
+
+跨境实网存在 15–40 ms 正常 RTT 抖动，但 0 抖动单元测试无法暴露该问题。旧版 `brake()` 以 `rtt >= base + max(2ms, base/40)` 判排队，且 `ActiveProbe` 触发 `brake()` 后将 `step` 重置为 `1`，导致 `FastStart` 在 2–5 Mbps 即被提前掐断、后续每轮探测反复退回 `lightDrain`，6 秒下载均速跌至 ~40–50 Mbps（Speedtest 仅 30 Mbps）。已同步 `libcubo` v2.0.9：仅用 `rtt < srtt` 下行偏差估计 `jitter` 并加入 `brake()` 裕度与交付率停滞判定，`ActiveProbe` 触发制动时仅将 `step` 降 1，并新增 `TestStartupJitterAndProbe` 回归测试。后续调参必须同时验证 0 抖动与 30–40 ms 抖动场景。
+
 ## 2026-12-26 17:32:00 UTC+0800
 
 > 端口跳跃导致服务端 Cubo 被替换为 NewReno

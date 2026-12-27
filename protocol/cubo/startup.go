@@ -32,7 +32,7 @@ func initialRate(mss, rtt uint32) uint64 {
 }
 
 // 短窗只累计新交付，避免重复累计重叠的速率样本；对齐 libcubo brake()。
-func (s *startup) brake(a *ackIn, base uint32, ph phase) bool {
+func (s *startup) brake(a *ackIn, base uint32, ph phase, jitter uint8) bool {
 	if a.idle || a.limited {
 		*s = startup{}
 		return false
@@ -51,7 +51,8 @@ func (s *startup) brake(a *ackIn, base uint32, ph phase) bool {
 	}
 	// 将排队起点编码为本采样窗内的 1/16 RTT 刻度，向上取整。
 	unit := uint64(max(1, base/16))
-	rising := uint64(a.rtt) >= uint64(base)+max(2000, uint64(base)/40)
+	jPad := min(3*uint64(jitter)*500, max(40000, uint64(base)/2))
+	rising := uint64(a.rtt) >= uint64(base)+max(2000, uint64(base)/40)+jPad
 	sustained := rising && s.queued && span >= uint64(uint32(s.queueTick)+1)*unit
 	signal := rising && s.queued
 	if rising && !s.queued {
@@ -69,7 +70,8 @@ func (s *startup) brake(a *ackIn, base uint32, ph phase) bool {
 			return false
 		}
 		s.delivery = v
-		if a.pace > uint64(v)*64*(100+excessPercent)/100 {
+		stagnant := jitter == 0 || prev == 0 || 100*uint64(v) < 105*uint64(prev)
+		if stagnant && a.pace > uint64(v)*64*(100+excessPercent)/100 {
 			s.excess = min(excessWindows, s.excess+1)
 		} else {
 			s.excess = 0

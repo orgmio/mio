@@ -31,8 +31,8 @@ const (
 )
 
 type ackIn struct {
-	now                                              uint64
-	rtt, srtt, sendSpan, ackSpan, interval, mss      uint32
+	now                                               uint64
+	rtt, srtt, sendSpan, ackSpan, interval, mss       uint32
 	delivered, prior, acked, lost, sample, sampleLost uint32
 	bytes, pace, limit                                uint64
 	totalBytes                                        uint64
@@ -66,7 +66,7 @@ type coreState struct {
 	refreshed, since                                 uint64
 	baseline, rawBase, suspect, savedCwnd, candidate uint32
 	phase                                            phase
-	step, streak, stall, samples, backoff            uint8
+	step, streak, stall, samples, backoff, jitter    uint8
 	low, soft, slow, refresh, tried, cut             bool
 	round
 	prev    feedback
@@ -107,13 +107,27 @@ func (c *coreState) measure(a *ackIn) bool {
 		thresh = max(4, bdp/4)
 	}
 	low := a.flight <= thresh || c.phase == phaseRefRTT && a.flight <= max(16, a.cwnd)
+	r := a.rtt
+	if r > 0 && a.srtt > 0 && c.rtt > 0 && !a.idle && c.phase != phaseDrain && c.phase != phaseRefRTT {
+		j := uint64(c.jitter) * 500
+		if r < a.srtt {
+			dev := uint64(a.srtt - r)
+			if dev > j {
+				j = (j + dev) / 2
+			} else {
+				j = (15*j + dev) / 16
+			}
+		} else if uint64(r) <= uint64(c.rtt)+max(2000, uint64(c.rtt)/40) {
+			j = 15 * j / 16
+		}
+		c.jitter = uint8(min(255, (j+250)/500))
+	}
 	if !low {
 		c.low = false
 	}
 	if a.lost != 0 {
 		c.samples, c.low = 0, true
 	}
-	r := a.rtt
 	if r == 0 || a.idle {
 		return false
 	}
@@ -420,7 +434,7 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 		c.start.delivery = v
 		return
 	case c.phase == phaseFastStart:
-		if c.start.brake(a, c.rtt, c.phase) {
+		if c.start.brake(a, c.rtt, c.phase, c.jitter) {
 			c.lightDrain(now)
 		} else if c.stall >= 3 || (boundary && (f.persist || f.severe)) {
 			drain := a.flight > bdp || f.persist || f.severe
@@ -494,8 +508,8 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.enter(now, phaseDrain, true)
 			return
 		}
-		if 4*t >= 3*r && c.start.brake(a, c.rtt, c.phase) {
-			c.step = 1
+		if 4*t >= 3*r && c.start.brake(a, c.rtt, c.phase, c.jitter) {
+			c.step = max(1, c.step-1)
 			c.lightDrain(now)
 			return
 		}

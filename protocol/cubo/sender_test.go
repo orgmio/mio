@@ -106,7 +106,7 @@ func TestLongIdleTimestampNoWrap(t *testing.T) {
 		since:     usecPerSec,
 		refreshed: usecPerSec,
 	}
-	afterTwoHours := usecPerSec + uint64((2*time.Hour).Microseconds())
+	afterTwoHours := usecPerSec + uint64((2 * time.Hour).Microseconds())
 	a := ackIn{
 		now:   afterTwoHours,
 		rtt:   50_000,

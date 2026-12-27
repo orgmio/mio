@@ -249,17 +249,208 @@ func TestStartupFlightSteps(t *testing.T) {
 	} {
 		var s startup
 		a := ackIn{acked: 1, rtt: 160000, pace: 60000000, flight: tc.flight}
-		s.brake(&a, 160000, phaseFastStart)
+		s.brake(&a, 160000, phaseFastStart, 0)
 		a.now, a.totalBytes = 40000, 1600000
-		s.brake(&a, 160000, phaseFastStart)
+		s.brake(&a, 160000, phaseFastStart, 0)
 		// 在第二短窗内连续两拍 RTT 抬升激活 signal（间隔 5ms < R/16）。
 		a.rtt = 165000
 		a.now, a.totalBytes = 75000, 3000000
-		s.brake(&a, 160000, phaseFastStart)
+		s.brake(&a, 160000, phaseFastStart, 0)
 		a.now, a.totalBytes = 80000, 3200000
-		s.brake(&a, 160000, phaseFastStart)
+		s.brake(&a, 160000, phaseFastStart, 0)
 		if s.ceiling != tc.ceiling {
 			t.Fatalf("在途 %d，速率上限 %d，期望 %d", tc.flight, s.ceiling, tc.ceiling)
 		}
+	}
+}
+
+func TestStartupJitterAndProbe(t *testing.T) {
+	// 对齐 libcubo jitter_startup_and_probe：
+	// 1) 30-40ms 抖动叠加 1-2% 随机丢包时，FastStart 不应过早退出且均速接近满载；
+	// 2) 0ms 抖动对照需保持峰值排队受控。
+	type simPkt struct {
+		ackUs     uint64
+		rttUs     uint32
+		sentDeliv uint32
+		sentUs    uint64
+		lost      bool
+	}
+	const ringMask = (1 << 16) - 1
+	ring := make([]simPkt, 1<<16)
+
+	for _, tc := range []struct {
+		name                         string
+		mbps, baseMs, jitterMs, loss uint32
+		minFSMbps, minAvg, maxPeakMs float64
+	}{
+		{"0ms-jitter", 300, 115, 0, 0, 200, 250, 120},
+		{"30ms-jitter-1pct", 300, 115, 30, 1, 200, 220, 210},
+		{"40ms-jitter-2pct", 300, 115, 40, 2, 200, 200, 210},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := coreState{step: 1}
+			a := ackIn{mss: 1250, cwnd: initialCwndPackets}
+			var head, tail uint32
+			seed := uint32(123456789)
+			var paceCredit uint64
+			pacingRate := initialRate(a.mss, tc.baseMs*1000)
+			qPkts := 0.0
+			capPerMs := float64(tc.mbps) / 10.0
+			var inflight, delivered, srttUs, totalAcked, peakQUs uint32
+			var fsExitMbps float64
+			inFS := true
+
+			for ms := uint64(0); ms < 6000; ms++ {
+				nowUs := ms * 1000
+				var ackedNow, lostNow, rttNow, samplePkts, span uint32
+				priorDeliv := delivered
+				for head != tail && ring[head&ringMask].ackUs <= nowUs {
+					idx := head & ringMask
+					head++
+					if inflight > 0 {
+						inflight--
+					}
+					if ring[idx].lost {
+						lostNow++
+					} else {
+						ackedNow++
+						totalAcked++
+						delivered++
+						rttNow = ring[idx].rttUs
+						priorDeliv = ring[idx].sentDeliv
+						samplePkts = delivered - priorDeliv
+						span = uint32(nowUs - ring[idx].sentUs)
+					}
+				}
+				if ackedNow > 0 || lostNow > 0 {
+					if rttNow > 0 {
+						if srttUs == 0 {
+							srttUs = rttNow
+						} else {
+							srttUs = (7*srttUs + rttNow) / 8
+						}
+					}
+					a.now = nowUs
+					a.rtt = rttNow
+					a.srtt = srttUs
+					a.delivered = delivered
+					a.prior = priorDeliv
+					a.acked = ackedNow
+					a.lost = lostNow
+					a.sample = samplePkts
+					a.bytes = uint64(samplePkts) * uint64(a.mss)
+					a.totalBytes = uint64(delivered) * uint64(a.mss)
+					a.ackSpan, a.sendSpan, a.interval = span, span, span
+					a.sampleLost = 0
+					a.flight = inflight
+					a.pace = pacingRate
+					if lostNow > 0 {
+						a.state = caRecovery
+					} else {
+						a.state = caOpen
+					}
+					out := c.onAck(&a)
+					a.cwnd = out.cwnd
+					if out.pace > 0 {
+						pacingRate = out.pace
+					}
+					if inFS && c.phase != phaseFastStart {
+						inFS = false
+						fsExitMbps = float64(max(c.bw, c.peak)) * 0.000512
+					}
+				}
+				if qPkts > capPerMs {
+					qPkts -= capPerMs
+				} else {
+					qPkts = 0
+				}
+				paceCredit += pacingRate / 1000
+				if maxCredit := uint64(a.mss) * 64; paceCredit > maxCredit {
+					paceCredit = maxCredit
+				}
+				toSend := uint32(paceCredit / uint64(a.mss))
+				if inflight >= a.cwnd {
+					toSend = 0
+				} else if toSend > a.cwnd-inflight {
+					toSend = a.cwnd - inflight
+				}
+				paceCredit -= uint64(toSend) * uint64(a.mss)
+				for range toSend {
+					inflight++
+					drop := qPkts+1.0 > 6000.0
+					if !drop {
+						qPkts += 1.0
+					}
+					qUs := uint32(qPkts / capPerMs * 1000.0)
+					if qUs > peakQUs {
+						peakQUs = qUs
+					}
+					seed = 1664525*seed + 1013904223
+					var jUs uint32
+					if tc.jitterMs > 0 {
+						jUs = (seed >> 16) % (tc.jitterMs*1000 + 1)
+					}
+					seed = 1664525*seed + 1013904223
+					if tc.loss > 0 && (seed>>16)%100 < tc.loss {
+						drop = true
+					}
+					rttUs := tc.baseMs*1000 + qUs + jUs
+					ring[tail&ringMask] = simPkt{
+						ackUs:     nowUs + uint64(rttUs),
+						rttUs:     rttUs,
+						sentDeliv: delivered,
+						sentUs:    nowUs,
+						lost:      drop,
+					}
+					tail++
+				}
+			}
+			avgMbps := float64(totalAcked) * 10.0 / 6000.0
+			if inFS || fsExitMbps < tc.minFSMbps {
+				t.Fatalf("FastStart 退出带宽不足: inFS=%v fsExit=%.1f Mbps (期望 >= %.1f)", inFS, fsExitMbps, tc.minFSMbps)
+			}
+			if avgMbps < tc.minAvg {
+				t.Fatalf("6s 均速不足: %.1f Mbps (期望 >= %.1f)", avgMbps, tc.minAvg)
+			}
+			if peakMs := float64(peakQUs) / 1000.0; peakMs > tc.maxPeakMs {
+				t.Fatalf("峰值排队超限: %.1f ms (期望 <= %.1f)", peakMs, tc.maxPeakMs)
+			}
+		})
+	}
+
+	// ActiveProbe 触发 brake() 时 step 仅降 1（1-indexed: 3 -> 2），不归 1。
+	c := coreState{step: 1}
+	a := ackIn{
+		now: 200000, acked: 320, sample: 5120, bytes: 5120 * 1250, mss: 1250,
+		rtt: 160000, srtt: 160000, ackSpan: 160000, interval: 160000,
+		cwnd: 8000, flight: 2048, pace: 60000000,
+	}
+	a.delivered += a.acked
+	a.totalBytes = uint64(a.delivered) * uint64(a.mss)
+	c.onAck(&a)
+	a.now += 10000
+	a.prior = a.delivered
+	a.delivered += a.acked
+	a.totalBytes = uint64(a.delivered) * uint64(a.mss)
+	c.onAck(&a)
+
+	c.phase = phaseActiveProbe
+	c.step = 3
+	c.since = a.now - uint64(a.rtt)*3/4
+	c.start = startup{}
+	c.baseline = c.bw
+	for i := range 11 {
+		a.now += 10000
+		if i >= 9 {
+			a.rtt = 165000
+		} else {
+			a.rtt = 160000
+		}
+		a.delivered += a.acked
+		a.totalBytes = uint64(a.delivered) * uint64(a.mss)
+		c.onAck(&a)
+	}
+	if c.phase != phaseDrain || c.step != 2 {
+		t.Fatalf("ActiveProbe 触发 brake 后状态错误: phase=%d step=%d (期望 Drain, step=2)", c.phase, c.step)
 	}
 }
