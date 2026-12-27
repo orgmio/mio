@@ -124,3 +124,16 @@ func TestLongIdleTimestampNoWrap(t *testing.T) {
 		t.Fatalf("since 时间戳截断: got %d want %d", c.since, afterTwoHours)
 	}
 }
+
+func TestRetransmissionTimeoutPreservesSavedCwnd(t *testing.T) {
+	s := NewSender(1250)
+	s.cwnd = 200
+	s.OnRetransmissionTimeout(true)
+	if s.cwnd != minCwndPkts || s.core.savedCwnd != 200 {
+		t.Fatalf("首次超时未保存原始窗口: cwnd=%d saved=%d", s.cwnd, s.core.savedCwnd)
+	}
+	s.OnRetransmissionTimeout(true)
+	if s.core.savedCwnd != 200 {
+		t.Fatalf("连续超时覆写了原始窗口: saved=%d", s.core.savedCwnd)
+	}
+}

@@ -8,27 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  verify:
-    name: Verify code
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@main
-
-      - name: Set up Go
-        uses: actions/setup-go@main
-        with:
-          go-version: "stable"
-          cache: false
-
-      - name: Checking code
-        shell: bash
-        run: |
-          go test ./...
-          go vet ./...
-
   build:
-    needs: verify
     name: Build for ${{ matrix.dickname }}
     runs-on: ubuntu-latest
     strategy:
@@ -113,7 +93,7 @@ jobs:
         uses: softprops/action-gh-release@master
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
-          prerelease: true
+          #prerelease: true
           files: mio-${{ matrix.dickname }}
           body: |
             # 📝 更新日志

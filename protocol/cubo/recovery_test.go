@@ -328,3 +328,233 @@ func TestCruisePersistAndRefRTTRefresh(t *testing.T) {
 		t.Fatalf("REF_RTT 未刷新时间戳 phase=%d refreshed=%d tried=%v", r.phase, r.refreshed, r.tried)
 	}
 }
+
+func TestMeasureFullLoadGuard(t *testing.T) {
+	// 满载巡航（cwnd = 4 BDP, inflight ≈ 1 BDP）波动不得误判低负载污染基线 RTT。
+	c := coreState{step: 1}
+	a := ackIn{
+		now: 100000, rtt: 100000, srtt: 100000, ackSpan: 100000, interval: 100000, mss: 1250,
+		delivered: 800, acked: 800, sample: 800, bytes: 800 * 1250,
+		flight: 800, cwnd: 3200, pace: 10000000,
+	}
+	c.onAck(&a)
+	if c.rtt != 100000 || packets(max(c.bw, c.peak), c.rtt, a.mss) != 800 {
+		t.Fatalf("基线建立异常 rtt=%d bw=%d peak=%d", c.rtt, c.bw, c.peak)
+	}
+	c.enter(a.now, phaseCruise, false)
+	a.cwnd = 3200 // 旧逻辑 cwnd/4 == 800 会将 1 BDP 误判为低负载
+	a.rtt = 120000
+	a.srtt = 115000
+	for i := range 12 {
+		a.now += 5000
+		if i&1 == 1 {
+			a.flight = 790
+		} else {
+			a.flight = 810
+		}
+		a.acked = 40
+		a.delivered += a.acked
+		c.onAck(&a)
+	}
+	if c.rtt != 100000 || c.samples != 0 {
+		t.Fatalf("满载巡航波动污染了基线 RTT: rtt=%d samples=%d", c.rtt, c.samples)
+	}
+}
+
+func TestSampleU16ProportionalScale(t *testing.T) {
+	// 10 Gbps LFN 单轮 120,000 包（跨越 65535），10% 丢包比例应保持稳定。
+	c := coreState{step: 1, rtt: 100000, next: 1}
+	a := ackIn{
+		rtt: 100000, srtt: 100000, ackSpan: 100000, interval: 100000, mss: 1250,
+		flight: 100000, cwnd: 200000, pace: 1500000000,
+	}
+	for range 4 {
+		a.now += 20000
+		a.acked = 27000
+		a.lost = 3000
+		a.sample = 27000
+		a.bytes = uint64(a.sample) * uint64(a.mss)
+		a.prior = 0
+		a.delivered += a.acked
+		c.onAck(&a)
+	}
+	total := uint64(c.delivered) + uint64(c.lost)
+	if c.delivered > 65535 || c.lost > 65535 || total == 0 ||
+		uint64(c.lost)*100 < total*9 || uint64(c.lost)*100 > total*11 {
+		t.Fatalf("等比例缩放丢包率失真 delivered=%d lost=%d", c.delivered, c.lost)
+	}
+}
+
+func TestV208ProbeAndFinishFixes(t *testing.T) {
+	newBase := func() (coreState, ackIn) {
+		c := coreState{step: 1}
+		a := ackIn{
+			rtt: 100000, srtt: 100000, ackSpan: 100000, interval: 100000, mss: 1250,
+			acked: 800, sample: 800, bytes: 800 * 1250, flight: 800, cwnd: 3200, pace: 10000000,
+		}
+		a.now += 100000
+		a.delivered = 800
+		c.onAck(&a)
+		// 结算首轮，使 c.bw = 156250 稳定落盘，对齐 libcubo reset() + tick()。
+		a.now += 100000
+		a.prior = a.delivered
+		a.delivered += a.acked
+		c.onAck(&a)
+		return c, a
+	}
+	tick := func(c *coreState, a *ackIn) ackOut {
+		a.now += 100000
+		a.prior = a.delivered
+		a.delivered += a.acked
+		a.bytes = uint64(a.sample) * uint64(a.mss)
+		return c.onAck(a)
+	}
+
+	// 1. 50% 随机丢包扩容（80->120 Mbps）应按基础档位增益升档；探测未涨速不进 DRAIN。
+	c, a := newBase()
+	c.enter(a.now, phaseCruise, false)
+	c.backoff = 2
+	a.acked, a.sample, a.lost, a.sampleLost = 400, 400, 400, 400
+	a.pace = 20000000
+	tick(&c, &a)
+	tick(&c, &a)
+	if !c.prev.random || c.rawBase != 78125 {
+		t.Fatalf("随机丢包基线未建立 random=%v rawBase=%d", c.prev.random, c.rawBase)
+	}
+	c.enter(a.now, phaseActiveProbe, false)
+	c.step = 1
+	a.acked, a.sample, a.lost, a.sampleLost = 600, 600, 600, 600
+	a.pace = 25000000
+	tick(&c, &a)
+	if c.phase != phaseActiveProbe || c.step != 2 || max(c.bw, c.peak) != 234375 {
+		t.Fatalf("高随机丢包扩容升档失败 phase=%d step=%d bw=%d peak=%d", c.phase, c.step, c.bw, c.peak)
+	}
+
+	c, a = newBase()
+	c.enter(a.now, phaseCruise, false)
+	c.backoff = 2
+	a.acked, a.sample, a.lost, a.sampleLost = 400, 400, 400, 400
+	a.pace = 20000000
+	tick(&c, &a)
+	tick(&c, &a)
+	c.enter(a.now, phaseActiveProbe, false)
+	c.step = 1
+	a.flight = 800
+	a.pace = 25000000
+	tick(&c, &a)
+	tick(&c, &a)
+	if c.phase != phaseCruise {
+		t.Fatalf("无排队纯随机丢包探测失败不应进入 DRAIN: phase=%d", c.phase)
+	}
+
+	// 2. ACTIVE_PROBE 容忍短暂受限（< 1.5 R），持续受限达 1.5 R 干净退回 CRUISE 无惩罚。
+	c, a = newBase()
+	c.enter(a.now, phaseActiveProbe, false)
+	c.step, c.backoff = 3, 0
+	a.limited = true
+	tick(&c, &a)
+	if c.phase != phaseActiveProbe || c.step != 3 || c.backoff != 0 {
+		t.Fatalf("短暂受限过早中断探测 phase=%d step=%d backoff=%d", c.phase, c.step, c.backoff)
+	}
+	tick(&c, &a)
+	if c.phase != phaseCruise || c.step != 3 || c.backoff != 0 {
+		t.Fatalf("持续受限未干净退回 CRUISE phase=%d step=%d backoff=%d", c.phase, c.step, c.backoff)
+	}
+
+	// 3. SOFT 探测应坚持至 2 R，在 1.8 R 涨速 >= 10% 时解除 SOFT。
+	c, a = newBase()
+	c.enter(a.now, phaseActiveProbe, false)
+	c.soft = true
+	a.now += 160000
+	a.prior = a.delivered - 1
+	a.acked, a.sample, a.lost, a.sampleLost = 40, 800, 0, 0
+	a.bytes = uint64(a.sample) * uint64(a.mss)
+	a.delivered += a.acked
+	c.onAck(&a)
+	if c.phase != phaseActiveProbe || !c.soft {
+		t.Fatalf("SOFT 探测在 1.6 R 过早退出 phase=%d soft=%v", c.phase, c.soft)
+	}
+	a.now += 20000
+	a.sample = 890
+	a.bytes = uint64(a.sample) * uint64(a.mss)
+	a.delivered += a.acked
+	c.onAck(&a)
+	if c.phase != phaseActiveProbe || c.soft {
+		t.Fatalf("SOFT 探测在 1.8 R 达标未解除 phase=%d soft=%v", c.phase, c.soft)
+	}
+
+	// 4. 多 ACK 轮内早期已有轻微部分补偿（peak > raw），轮末仍应执行完整轮补偿。
+	c, a = newBase()
+	c.enter(a.now, phaseCruise, false)
+	a.pace = 10000000
+	a.sampleLost = 0
+	rstart := a.delivered
+	a.now += 20000
+	a.acked, a.lost, a.sample = 20, 1, 640
+	a.bytes = uint64(a.sample) * uint64(a.mss)
+	a.prior = rstart - 1
+	a.delivered += a.acked
+	c.onAck(&a)
+	a.now += 40000
+	a.acked, a.lost = 620, 159
+	a.delivered += a.acked
+	c.onAck(&a)
+	a.now += 40000
+	a.acked, a.lost = 20, 0
+	a.prior = rstart
+	a.delivered += a.acked
+	c.onAck(&a)
+	if c.bw != 156250 {
+		t.Fatalf("多 ACK 轮末完整补偿丢失 bw=%d, want 156250", c.bw)
+	}
+
+	// 5. 轮中退出 REF_RTT 到 CRUISE（且未处于 REFRESH），轮末不得因 refEcho 期间的低交付误置降容怀疑。
+	c, a = newBase()
+	c.enter(a.now, phaseRefRTT, false)
+	rstart = a.delivered
+	a.flight = a.cwnd + 1 // 保持 REF_RTT 直至超时退出，确保轮末仅由 refEcho 阻断误降容
+	a.now += 20000
+	a.acked, a.sample = 200, 200
+	a.bytes = uint64(a.sample) * uint64(a.mss)
+	a.rtt, a.srtt = 140000, 140000
+	a.prior = rstart - 1
+	a.delivered += a.acked
+	c.onAck(&a)
+	if c.phase != phaseRefRTT {
+		t.Fatalf("首拍不应提前离开 REF_RTT: phase=%d", c.phase)
+	}
+	a.now += 300000
+	a.delivered += a.acked
+	c.onAck(&a)
+	if c.phase != phaseCruise || c.refresh {
+		t.Fatalf("REF_RTT 超时未回 CRUISE: phase=%d refresh=%v", c.phase, c.refresh)
+	}
+	a.now += 20000
+	a.prior = rstart
+	a.delivered += a.acked
+	c.onAck(&a)
+	if c.suspect != 0 {
+		t.Fatalf("轮中退出 REF_RTT 误触发降容怀疑 suspect=%d", c.suspect)
+	}
+
+	// 6. FAST_START 平直 RTT（noLift）25% 纯随机丢包不得误判为突发溢出跳过补偿。
+	c, a = newBase()
+	a.sampleLost = 0
+	a.pace = 30000000
+	a.rtt, a.srtt = 100000, 100000
+	rstart = a.delivered
+	a.now += 50000
+	a.acked, a.lost, a.sample = 880, 220, 880
+	a.bytes = uint64(a.sample) * uint64(a.mss)
+	a.prior = rstart - 1
+	a.delivered += a.acked
+	c.onAck(&a)
+	a.now += 50000
+	a.acked, a.lost = 40, 0
+	a.prior = rstart
+	a.delivered += a.acked
+	c.onAck(&a)
+	if c.bw <= 171875 {
+		t.Fatalf("平直 RTT 纯随机丢包被误判为 burst 跳过补偿 bw=%d", c.bw)
+	}
+}

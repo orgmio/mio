@@ -21,7 +21,7 @@ const (
 	minPacingBps       uint64 = 65536
 	initialCwndPackets        = 32
 	defaultInitRTTUs          = 60_000
-	Version                   = "v2.0.7"
+	Version                   = "v2.0.8"
 )
 
 // Use 在 QUIC 连接上安装用户态 cubo 拥塞控制器。
@@ -367,7 +367,9 @@ func (s *Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 	}
 	mss := uint32(max(s.maxDatagramSize, 1))
 	srttUs := s.currentSRTTUs(-1)
-	s.core.savedCwnd = s.cwnd
+	if s.core.savedCwnd == 0 {
+		s.core.savedCwnd = s.cwnd
+	}
 	s.caState = caLoss
 	s.core.restart, s.pressure = false, 0
 	s.core.pressure = 0

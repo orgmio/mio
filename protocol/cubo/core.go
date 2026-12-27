@@ -48,10 +48,10 @@ type ackOut struct {
 }
 
 type round struct {
-	delivered, lost, high, measured uint32
-	raw, peak                       uint32
-	limited, echo, aboveLow, noLift bool
-	pressure                        uint8
+	delivered, lost, high, measured          uint32
+	raw, peak                                uint32
+	limited, echo, refEcho, aboveLow, noLift bool
+	pressure                                 uint8
 }
 
 type feedback struct {
@@ -97,7 +97,16 @@ func (c *coreState) remember(v uint32) {
 }
 
 func (c *coreState) measure(a *ackIn) bool {
-	low := a.flight <= max(4, a.cwnd/4) || c.phase == phaseRefRTT && a.flight <= max(16, a.cwnd)
+	bw := max(c.bw, c.peak)
+	var bdp uint32
+	if bw > 0 && c.rtt > 0 && a.mss > 0 {
+		bdp = packets(bw, c.rtt, a.mss)
+	}
+	thresh := max(4, a.cwnd/4)
+	if bdp > 0 {
+		thresh = max(4, bdp/4)
+	}
+	low := a.flight <= thresh || c.phase == phaseRefRTT && a.flight <= max(16, a.cwnd)
 	if !low {
 		c.low = false
 	}
@@ -159,10 +168,7 @@ func (c *coreState) finish(a *ackIn) bool {
 	if rtt == 0 {
 		rtt = c.rtt
 	}
-	flat := !c.aboveLow && c.noLift
-	if a.rtt != 0 {
-		flat = !liftedRTT(uint64(a.rtt), uint64(c.rtt))
-	}
+	flat := !c.aboveLow && c.noLift && (a.rtt == 0 || !liftedRTT(uint64(a.rtt), uint64(c.rtt)))
 	overflow := (c.phase == phaseFastStart || c.phase == phaseActiveProbe) &&
 		b > 0 && raw > 0 && rtt > 0 && flat && !c.limited &&
 		!c.prev.random && !f.high && !f.shallow && d >= 32 &&
@@ -179,10 +185,10 @@ func (c *coreState) finish(a *ackIn) bool {
 			(d < 8 || 4*c.measured >= d) &&
 			(a.srtt == 0 || c.rtt == 0 || 100*uint64(a.srtt) <= 125*uint64(c.rtt)):
 		f.random = true
-		// 区间缺少丢包数且峰值尚未补偿时，按完整交付轮补偿；轻排空不再重算溢出丢包。
-		burst := c.phase == phaseFastStart && b > 0 && raw > b &&
+		// 区间缺少丢包数时，按完整交付轮补偿；轻排空不再重算溢出丢包。
+		burst := c.phase == phaseFastStart && b > 0 && raw > b && !c.noLift &&
 			!c.prev.random && !c.prev.moderate && !c.prev.severe && d >= 32 && l*4 >= d
-		if a.sampleLost == 0 && !burst && raw > 0 && p == raw && a.pace > 0 &&
+		if a.sampleLost == 0 && !burst && raw > 0 && a.pace > 0 &&
 			!(c.phase == phaseDrain && c.start.delivery > 0) &&
 			a.state < caCWR && !c.limited {
 			comp := min(raw*uint64(n)/uint64(d), a.pace/64, uint64(u32Max))
@@ -202,7 +208,7 @@ func (c *coreState) finish(a *ackIn) bool {
 	} else {
 		c.streak = 0
 	}
-	drop := d > 0 && p > 0 && !c.limited && c.phase != phaseRefRTT && !c.refresh && f.high && p*10 < b*7
+	drop := d > 0 && p > 0 && !c.limited && !c.refEcho && c.phase != phaseRefRTT && !c.refresh && f.high && p*10 < b*7
 	if (c.phase != phaseFastStart && f.shallow) || drop {
 		if c.suspect > 0 {
 			clear(c.history[:])
@@ -280,22 +286,27 @@ func (c *coreState) sampleRate(a *ackIn, overflowed *bool) uint32 {
 	c.pressure = min(2, c.pressure+a.pressure)
 	c.limited = c.limited || a.limited || a.idle
 	c.echo = c.echo || c.phase == phaseDrain || c.phase == phaseRefRTT || c.refresh
-	if a.acked > 65535-c.delivered || a.lost > 65535-c.lost {
-		c.delivered /= 2
-		c.lost /= 2
-		c.measured /= 2
-		c.high /= 2
+	if c.phase == phaseRefRTT || c.refresh {
+		c.refEcho = true
 	}
-	d := min(a.acked, 65535-c.delivered)
+	d, l := a.acked, a.lost
+	for uint64(c.delivered)+uint64(d) > 65535 || uint64(c.lost)+uint64(l) > 65535 {
+		c.delivered >>= 1
+		c.lost >>= 1
+		c.measured >>= 1
+		c.high >>= 1
+		d >>= 1
+		l >>= 1
+	}
 	c.delivered += d
-	c.lost += min(a.lost, 65535-c.lost)
+	c.lost += l
 	r, base := uint64(a.rtt), uint64(c.rtt)
 	lifted := liftedRTT(r, base)
 	highThresh := base + max(8000, base/4)
-	if r > 0 && d > 0 && !a.idle {
+	if r > 0 && a.acked > 0 && !a.idle {
 		c.measured += d
 		c.noLift = c.noLift || !lifted
-		if 10*r > 11*base && (d >= 16 && 8*d >= c.delivered ||
+		if 10*r > 11*base && (a.acked >= 16 && 8*d >= c.delivered ||
 			a.srtt > 0 && 10*uint64(a.srtt) > 11*base || r > highThresh) {
 			c.aboveLow = true
 		}
@@ -343,11 +354,15 @@ func (c *coreState) sampleRate(a *ackIn, overflowed *bool) uint32 {
 	return v
 }
 
-func (c *coreState) probeGain() uint32 {
-	g := [4]uint32{320, 410, 512, 614}[c.step-1]
+func (c *coreState) baseProbeGain() uint32 {
 	if c.soft {
-		g = 307
+		return 307
 	}
+	return [4]uint32{320, 410, 512, 614}[c.step-1]
+}
+
+func (c *coreState) probeGain() uint32 {
+	g := c.baseProbeGain()
 	if c.lowLoss() && c.delivered >= 8 && !c.limited {
 		if c.phase == phaseActiveProbe && c.baseline > 0 && uint64(c.raw)*100 >= uint64(c.baseline)*98 {
 			return g
@@ -405,7 +420,7 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 		c.start.delivery = v
 		return
 	case c.phase == phaseFastStart:
-		if c.start.brake(a, c.rtt, c.phase, c.lost) {
+		if c.start.brake(a, c.rtt, c.phase) {
 			c.lightDrain(now)
 		} else if c.stall >= 3 || (boundary && (f.persist || f.severe)) {
 			drain := a.flight > bdp || f.persist || f.severe
@@ -479,7 +494,7 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			c.enter(now, phaseDrain, true)
 			return
 		}
-		if 4*t >= 3*r && c.start.brake(a, c.rtt, c.phase, c.lost) {
+		if 4*t >= 3*r && c.start.brake(a, c.rtt, c.phase) {
 			c.step = 1
 			c.lightDrain(now)
 			return
@@ -490,22 +505,34 @@ func (c *coreState) decide(a *ackIn, bdp uint32, boundary, fresh bool, v, b uint
 			}
 			return
 		}
-		if a.limited || f.moderate {
+		if a.limited || a.idle {
+			if 2*t >= 3*r {
+				c.enter(now, phaseCruise, false)
+			}
 			return
+		}
+		if f.moderate {
+			return
+		}
+		targetG := c.baseProbeGain()
+		probeLimit := uint64(3)
+		if c.soft {
+			probeLimit = 4
 		}
 		if c.soft && t <= 2*r && uint64(v)*10 >= 11*uint64(c.baseline) {
 			c.soft = false
 			c.backoff = 0
 			c.enter(now, phaseActiveProbe, false)
 		} else if t >= r {
-			if 5120*uint64(b) >= uint64(c.baseline)*(5120+13*uint64(c.probeGain()-256)) {
+			if 5120*uint64(b) >= uint64(c.baseline)*(5120+13*uint64(targetG-256)) {
 				c.backoff = 0
 				c.step = min(4, c.step+1)
 				c.enter(now, phaseActiveProbe, false)
-			} else if 2*t >= 3*r {
+			} else if 2*t >= probeLimit*r {
 				c.backoff = min(3, c.backoff+1)
 				c.step = max(1, c.step-1)
-				queued := uint64(a.flight)*20 > uint64(bdp)*21 || c.lost > 0 ||
+				lossQueue := c.lost > 0 && !c.lowLoss() && !f.random
+				queued := uint64(a.flight)*20 > uint64(bdp)*21 || lossQueue ||
 					a.rtt > 0 && liftedRTT(uint64(a.rtt), r)
 				if queued {
 					c.enter(now, phaseDrain, false)

@@ -32,7 +32,7 @@ func initialRate(mss, rtt uint32) uint64 {
 }
 
 // 短窗只累计新交付，避免重复累计重叠的速率样本；对齐 libcubo brake()。
-func (s *startup) brake(a *ackIn, base uint32, ph phase, roundLost uint32) bool {
+func (s *startup) brake(a *ackIn, base uint32, ph phase) bool {
 	if a.idle || a.limited {
 		*s = startup{}
 		return false
@@ -53,7 +53,7 @@ func (s *startup) brake(a *ackIn, base uint32, ph phase, roundLost uint32) bool 
 	unit := uint64(max(1, base/16))
 	rising := uint64(a.rtt) >= uint64(base)+max(2000, uint64(base)/40)
 	sustained := rising && s.queued && span >= uint64(uint32(s.queueTick)+1)*unit
-	signal := (rising && s.queued) || roundLost > 0 || a.lost > 0
+	signal := rising && s.queued
 	if rising && !s.queued {
 		s.queueTick = uint8(min((span+unit-1)/unit, 255))
 	}

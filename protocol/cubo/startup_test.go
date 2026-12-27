@@ -187,30 +187,38 @@ func TestStartupDrainExit(t *testing.T) {
 
 func TestStartupBrakeExcessAndProbeGuard(t *testing.T) {
 	const base = 160000
-	// 1. FAST_START 下零排队零丢包不启用 ceiling；出现丢包信号且持续超发后按档位限速，持续排队 1/16 RTT 后轻排空。
+	// 1. FAST_START 下无排队（即便存在纯随机丢包）不启用 ceiling；
+	// 出现连续两拍真实 RTT 抬升且持续超发后按档位限速，持续排队满 1/16 RTT 后轻排空。
 	c := coreState{phase: phaseFastStart, rtt: base, step: 1}
 	a := ackIn{acked: 1, rtt: base, srtt: base, pace: 60000000, flight: rampFlight, mss: 1250}
 	for i := 0; i <= 8; i++ {
 		a.now = uint64(i) * 10000
 		a.totalBytes = uint64(i) * 400000
+		if i > 0 && i%4 == 0 {
+			a.lost = 5
+		} else {
+			a.lost = 0
+		}
 		c.decide(&a, 1000, false, false, 0, 800000, true, false)
 	}
 	if c.phase != phaseFastStart || c.start.ceiling != 0 {
-		t.Fatalf("无排队无丢包时误启用限速 %+v", c.start)
+		t.Fatalf("无排队或纯随机丢包时误启用限速 %+v", c.start)
 	}
-	a.lost = 1
-	a.now += 40000
-	a.totalBytes += 1600000
-	c.decide(&a, 1000, false, false, 0, 800000, true, false)
-	if c.start.ceiling != 62500000 {
-		t.Fatalf("丢包信号叠加持续超发未限速 %+v", c.start)
-	}
+	// 在下一个 40ms 短窗末尾前 5ms (< R/16=10ms) 插入首拍 RTT 抬升，
+	// 使满窗时满足连续两拍排队（signal=true）但未满 1/16 RTT，先激活限速再触发轻排空。
 	a.lost = 0
 	a.rtt = base + 5000
-	a.now += 10000
+	a.now = 115000
+	a.totalBytes = 4600000
 	c.decide(&a, 1000, false, false, 0, 800000, true, false)
-	if c.phase != phaseFastStart {
-		t.Fatal("单次抖动提前排空")
+	if c.phase != phaseFastStart || c.start.ceiling != 0 {
+		t.Fatalf("单次抖动提前限速或排空 %+v", c.start)
+	}
+	a.now = 120000
+	a.totalBytes = 4800000
+	c.decide(&a, 1000, false, false, 0, 800000, true, false)
+	if c.phase != phaseFastStart || c.start.ceiling != 62500000 {
+		t.Fatalf("连续两拍排队叠加持续超发未按预期限速 phase=%d start=%+v", c.phase, c.start)
 	}
 	a.now += 10000
 	c.decide(&a, 1000, false, false, 0, 800000, true, false)
@@ -240,13 +248,16 @@ func TestStartupFlightSteps(t *testing.T) {
 		{rampFlight - 1, 0}, {rampFlight, 62500000}, {2 * rampFlight, 61250000}, {3 * rampFlight, 60937500},
 	} {
 		var s startup
-		a := ackIn{acked: 1, rtt: 160000, pace: 60000000, flight: tc.flight, lost: 1}
-		s.brake(&a, 160000, phaseFastStart, 0)
-		for i := 1; i <= 2; i++ {
-			a.now = uint64(i) * 40000
-			a.totalBytes = uint64(i) * 1600000
-			s.brake(&a, 160000, phaseFastStart, 0)
-		}
+		a := ackIn{acked: 1, rtt: 160000, pace: 60000000, flight: tc.flight}
+		s.brake(&a, 160000, phaseFastStart)
+		a.now, a.totalBytes = 40000, 1600000
+		s.brake(&a, 160000, phaseFastStart)
+		// 在第二短窗内连续两拍 RTT 抬升激活 signal（间隔 5ms < R/16）。
+		a.rtt = 165000
+		a.now, a.totalBytes = 75000, 3000000
+		s.brake(&a, 160000, phaseFastStart)
+		a.now, a.totalBytes = 80000, 3200000
+		s.brake(&a, 160000, phaseFastStart)
 		if s.ceiling != tc.ceiling {
 			t.Fatalf("在途 %d，速率上限 %d，期望 %d", tc.flight, s.ceiling, tc.ceiling)
 		}
